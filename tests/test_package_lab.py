@@ -58,7 +58,8 @@ class PortablePackageTests(unittest.TestCase):
             file.write_bytes(b"PRIVATE")
         before = self.config.read_bytes()
         output = package_lab.build_package(self.root)
-        self.assertEqual(output.parent, self.root / "releases")
+        # Windows may spell the same TEMP directory using an 8.3 short name.
+        self.assertTrue(output.parent.samefile(self.root / "releases"))
         self.assertEqual(before, self.config.read_bytes())
         self.assertEqual(output.name, "Odor_RatingPilot_v5.0.1.zip")
         dest = self.root / "另一台 电脑"
