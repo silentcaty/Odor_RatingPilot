@@ -78,7 +78,7 @@ def scripted_ui(events):
 
 
 class RatingPageTests(unittest.TestCase):
-    def test_all_selections_retain_fixed_anchors_without_duplicate_or_overlapping_labels(self):
+    def test_every_tick_keeps_its_label_for_all_choices_and_hover_states(self):
         ui = scripted_ui([])
         ui.text = lambda value, pos, height, color="white", wrap=None: Stim(
             text=value, pos=pos, height=height, color=color, wrap=wrap)
@@ -88,27 +88,39 @@ class RatingPageTests(unittest.TestCase):
             else:
                 scale = DiscreteScale(ui, options, -.05, -.58, .58, radius=.022,
                                       number_dy=-.09, anchor_dy=.10, label_height=.030)
-            anchors = (0, 3, 6) if len(options) == 7 else (0, 2, 4)
-            fixed = {i: scale.anchors[i].pos for i in anchors}
+            fixed = [(item, item.pos) for item in scale.labels]
             for choice in (None, *range(1, len(options)+1), 2, 1, None):
                 with self.subTest(key=key, choice=choice):
                     for hover in (None, 2, 3):
                         stims = scale.stimuli(choice, hover)
                         labels = [s for s in stims if getattr(s, "text", None) in options]
-                        expected = set(anchors)
-                        if choice is not None:
-                            expected.add(choice-1)
-                        self.assertCountEqual([s.text for s in labels], [options[i] for i in expected])
-                        for i, pos in fixed.items():
-                            self.assertIn(scale.anchors[i], stims)
-                            self.assertEqual(scale.anchors[i].pos, pos)
-                            self.assertEqual(scale.anchors[i].color, "white" if choice == i+1 else "#DCDCDC")
-                        labels.sort(key=lambda s: s.pos[0])
-                        for item in labels:
-                            self.assertEqual(item.pos[0], scale.xs[options.index(item.text)])
+                        self.assertEqual([s.text for s in labels], options)
+                        self.assertEqual([(s, s.pos) for s in labels], fixed)
+                        for i, item in enumerate(labels):
+                            self.assertEqual(item.color, "white" if choice == i+1 else "#DCDCDC")
+                            self.assertEqual(item.pos[0], scale.xs[i])
                             self.assertLess(len(item.text)*item.height, item.wrap)
                         for a, b in zip(labels, labels[1:]):
                             self.assertLess(a.pos[0] + a.wrap/2, b.pos[0] - b.wrap/2)
+
+    def test_practice_preview_and_both_rating_pages_always_show_all_28_labels(self):
+        for trial in (None, 1):
+            with self.subTest(trial=trial):
+                ui = scripted_ui([])
+                ui.flip = Mock(return_value=1.0)
+                ui.timeline = Mock()
+                ui.smoke = True
+                page = OdorRatingsPage(ui, trial)
+                if trial is None:
+                    page.practice_intro()
+                page.begin()
+                for (key, _, _), choice in zip(ODOR_QUESTIONS, (2, 3, 5, 6)):
+                    page.state.choose(key, choice, 2.0)
+                    page.draw()
+                expected = [text for _, _, options in ODOR_QUESTIONS for text in options]
+                for frame in ui.flip.call_args_list:
+                    texts = [getattr(stim, "text", None) for stim in frame.args[0]]
+                    self.assertEqual([text for text in texts if text in expected], expected)
 
     def prepare_page(self, image_stim):
         ui = scripted_ui([])
@@ -145,7 +157,8 @@ class RatingPageTests(unittest.TestCase):
         page.draw(0, 2)
         current = page.ui.flip.call_args.args[0]
         self.assertNotIn(first, current)
-        self.assertIn(page.scales[0].selected_label, current)
+        self.assertIn(page.scales[0].labels[2], current)
+        self.assertEqual(page.scales[0].labels[2].color, "white")
 
     def test_resize_or_texture_error_uses_live_stimuli(self):
         with patch("builtins.print"):

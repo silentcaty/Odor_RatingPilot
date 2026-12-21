@@ -46,6 +46,7 @@
 !/docs/signal.png
 !/docs/subject.png
 !/docs/scale_selected.png
+!/docs/scale_initial.png
 /config/*
 !/config/defaults.json
 !/config/profiles/

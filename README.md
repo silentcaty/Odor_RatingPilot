@@ -40,7 +40,7 @@
 3. 练习评分时可自由点击七个分数并反复改选。四项均选好后按空格或点击「继续」。在「练习完成」页再按空格才开始正式试次。记忆筛选的附加问题仅出现在正式试次。
 4. 练习不占材料和正式试次编号，练习结果不会进入 `trials.csv`、`responses.csv` 或分组。练习过程保留在 `session.json` 的 `practice` 及 `events.csv`。呼吸标注保留 `rating_guide` 和 `practice_*` 阶段，便于分析时排除练习。命令行可用 `--practice` 或 `--no-practice` 覆盖默认值。
 
-1、4、7 分的说明始终显示。选中其他分数时，该分数上方还会显示对应含义。[查看选中 3、2、5、6 分的效果](docs/scale_selected.png)
+所有分值的文字说明从打开量表时就显示。选择或改选只改变高亮，说明始终留在原位。[查看未选择时的量表](docs/scale_initial.png) · [查看选中 3、2、5、6 分的效果](docs/scale_selected.png)
 
 ![四维评分说明](docs/rating_guide.png)
 
