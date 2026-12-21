@@ -1,0 +1,192 @@
+"""Explicit, side-by-side installation of a published Windows release."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from urllib.request import getproxies
+from zipfile import BadZipFile, ZipFile
+import zlib
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = "Odor_RatingPilot"
+API = f"repos/silentcaty/{PROJECT}/releases"
+VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+LIMIT = 256 * 1024 * 1024
+
+
+def github_env():
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    # GitHub CLI does not automatically read Windows' Internet Options.
+    if os.name == "nt" and not env.get("HTTPS_PROXY"):
+        proxies = getproxies()
+        proxy = proxies.get("https")
+        # Python 3.8 expands one bare Windows proxy address into scheme-specific
+        # URLs. With a shared HTTP proxy the HTTPS tunnel also uses HTTP CONNECT.
+        if proxy and proxy.startswith("https://") and proxies.get("http") == "http://" + proxy[8:]:
+            proxy = proxies["http"]
+        if proxy:
+            env["HTTPS_PROXY"] = proxy
+    return env
+
+
+def gh(*args, error, output=subprocess.PIPE):
+    """Keep GitHub credentials and all interactive prompts inside the user's gh installation."""
+    executable = shutil.which("gh.exe" if os.name == "nt" else "gh")
+    if not executable or Path(executable).resolve().parent == Path.cwd().resolve():
+        raise ValueError("请先安装 GitHub CLI（https://cli.github.com/），再打开终端执行 gh auth login。")
+    result = subprocess.run(
+        [executable, *args], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+        timeout=180, env=github_env())
+    if result.returncode:
+        raise ValueError(error)
+    return result.stdout
+
+
+def latest():
+    gh("auth", "status", "--hostname", "github.com", output=subprocess.DEVNULL,
+       error="无法确认登录。请检查网络，并在终端执行 gh auth login --hostname github.com 登录已授权的账号。")
+    raw = gh("api", "--hostname", "github.com", f"{API}/latest",
+             error="未能读取正式版。请检查网络、私有仓库的访问权限以及是否已有正式发布。")
+    release = json.loads(raw)
+    if (not isinstance(release, dict) or release.get("draft") is not False
+            or release.get("prerelease") is not False
+            or not re.fullmatch("v" + VERSION, str(release.get("tag_name", "")))
+            or not isinstance(release.get("assets"), list)):
+        raise ValueError("正式版信息无效，需使用 vX.Y.Z 标签。")
+    tag = release["tag_name"]
+    name = f"{PROJECT}_{tag}.zip"
+    assets = [item for item in release["assets"] if isinstance(item, dict) and item.get("name") == name]
+    if len(assets) != 1:
+        raise ValueError(f"正式版须有唯一的 {name} 附件。")
+    asset = assets[0]
+    if (type(asset.get("id")) is not int or asset["id"] <= 0
+            or type(asset.get("size")) is not int or not 0 < asset["size"] <= LIMIT
+            or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", str(asset.get("digest")))):
+        raise ValueError("发布附件缺少有效的 GitHub SHA256 校验值，或附件编号、大小异常。请联系发布者。")
+    return tag, asset
+
+
+def version(raw):
+    text = raw.decode("utf-8-sig")
+    if not re.fullmatch(VERSION + r"(?:\r?\n)?", text):
+        raise ValueError("VERSION 应为三段数字，例如 5.0.1。")
+    return text.strip()
+
+
+def files(archive):
+    """Accept only regular files below one project root, including on Windows."""
+    members = archive.infolist()
+    if len(members) > 4096 or sum(item.file_size for item in members) > LIMIT:
+        raise ValueError("压缩包内文件数量或解压后体积异常。")
+    result = {}
+    seen = set()
+    for item in members:
+        parts = item.filename.rstrip("/").split("/")
+        key = item.filename.rstrip("/").casefold()
+        kind = stat.S_IFMT(item.external_attr >> 16)
+        if (parts[0] != PROJECT or item.orig_filename != item.filename or "//" in item.filename
+                or any(not re.fullmatch(r"[\w. -]+", part) or part.endswith((".", " "))
+                       or PureWindowsPath(part).is_reserved() for part in parts[1:])
+                or key in seen or (len(parts) == 1 and not item.is_dir())
+                or kind not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG)
+                or item.external_attr & 0x400 or item.flag_bits & 1):
+            raise ValueError("压缩包中存在不安全的路径、重复文件、链接或加密文件。")
+        seen.add(key)
+        if not item.is_dir():
+            result["/".join(parts[1:])] = item
+    if not {"VERSION", "run.py", "01_启动程序.cmd", "02_环境检查.cmd"}.issubset(result):
+        raise ValueError("压缩包缺少 VERSION 或启动文件。")
+    return result
+
+
+def verify(path, digest, destination=None):
+    """Verify the same file handle used for extraction. Without a destination, only read."""
+    match = re.fullmatch(PROJECT + r"_v(" + VERSION + r")\.zip", path.name)
+    if not match or not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest):
+        raise ValueError(f"请提供 {PROJECT}_vX.Y.Z.zip 和相应的 64 位 SHA256 校验值。")
+    if path.stat().st_size > LIMIT:
+        raise ValueError("附件过大。")
+    with path.open("rb") as stream:
+        checksum = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+        if checksum.hexdigest() != digest.split(":")[-1].lower():
+            raise ValueError("SHA256 校验失败，已停止解压。")
+        with ZipFile(stream) as archive:
+            contents = files(archive)
+            if contents["VERSION"].file_size > 64 or version(archive.read(contents["VERSION"])) != match[1]:
+                raise ValueError("压缩包内的 VERSION 与发布版本不一致。")
+            if destination is None:
+                if archive.testzip() is not None:
+                    raise BadZipFile()
+                return
+            for name, member in contents.items():
+                target = destination / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+
+
+def update(root):
+    current = version((root / "VERSION").read_bytes())
+    print(f"当前版本 v{current}，正在检查最新正式版……", flush=True)
+    tag, asset = latest()
+    if tuple(map(int, tag[1:].split("."))) <= tuple(map(int, current.split("."))):
+        print("没有更高的正式版本。")
+        return
+    target = root.parent / f"{PROJECT}_{tag}"
+    if os.path.lexists(target):
+        raise FileExistsError(f"目标已存在，已保留原样。请检查 {target}")
+    print(f"正在下载 {tag} 并核验 SHA256……", flush=True)
+    with tempfile.TemporaryDirectory(prefix=".odor-update-", dir=str(root.parent)) as temp:
+        package = Path(temp) / asset["name"]
+        with package.open("xb") as output:
+            gh("api", "--hostname", "github.com", "-H", "Accept: application/octet-stream",
+               f"{API}/assets/{asset['id']}", output=output, error="下载失败。请检查网络及仓库访问权限。")
+        if package.stat().st_size != asset["size"]:
+            raise ValueError("下载不完整，请重试。")
+        staged = Path(temp) / "new"
+        verify(package, asset["digest"], staged)
+        if os.path.lexists(target):
+            raise FileExistsError(f"目标已存在，已保留原样。请检查 {target}")
+        # On Windows rename fails if another updater created the directory in the meantime.
+        staged.rename(target)
+    print(f"新版已解压，尚未启动。\n{target}")
+    print("当前程序和实验数据保持原样。实验结束后请在新版中运行 02_环境检查.cmd。")
+    print(r"要沿用自建材料，可将 config\profiles 中不同名的自建 JSON 复制到新版同一位置，再核对材料与接线。")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="下载并校验最新正式版，解压到独立的同级目录。")
+    parser.add_argument("--verify", type=Path, metavar="ZIP", help="离线核验本地正式包，不下载或解压")
+    parser.add_argument("--sha256", help="与 --verify 配套使用的可信 SHA256 校验值")
+    args = parser.parse_args(argv)
+    if (args.verify is None) != (args.sha256 is None):
+        parser.error("--verify 与 --sha256 必须同时指定。")
+    try:
+        if args.verify is None:
+            update(ROOT)
+        else:
+            verify(args.verify, args.sha256)
+            print("离线校验通过，未解压。")
+    except subprocess.TimeoutExpired:
+        print("GitHub 连接超时，请检查网络后重试。", file=sys.stderr)
+    except (BadZipFile, zlib.error, RuntimeError, EOFError, json.JSONDecodeError):
+        print("发布信息或压缩包损坏，无法完成校验。", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"未安装新版。{exc}", file=sys.stderr)
+    else:
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

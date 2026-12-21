@@ -1,0 +1,7 @@
+# 本机已验证的核心依赖版本，Windows 首选 PsychoPy Standalone 2023.2.3 自带 Python 3.8.10 x64。
+# 此清单供核对，不包含 Python、Tk、设备驱动及 PsychoPy 全部传递依赖。请按 README.md 安装并自检。
+PsychoPy==2023.2.3
+PyQt5==5.15.6
+pyserial==3.5
+matplotlib==3.4.3
+numpy==1.24.4

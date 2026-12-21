@@ -1,0 +1,322 @@
+"""Off-screen operator actions with temporary settings and no physical device."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "app"))
+try:
+    from editor import NAME, CONCENTRATION
+    from workbench import C, W, Workbench
+except ImportError as exc:
+    if not str(exc.name).startswith("PyQt5"):
+        raise
+    Workbench = None
+
+
+@unittest.skipIf(Workbench is None, "Requires PyQt5 offscreen")
+class WorkbenchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen"):
+            cls.app = W.QApplication.instance() or W.QApplication([])
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name) / "试验 空格"
+        self.config = folder / "config.json"
+        (folder / "profiles").mkdir(parents=True)
+        shutil.copyfile(ROOT/"config/profiles/original.json", folder/"profiles/original.json")
+        raw = json.loads((ROOT/"config/defaults.json").read_text(encoding="utf-8-sig"))
+        raw.update(active_profile="original", batch="II", yellow_s=2, delay_ms=500, port="COM7", repeats=1)
+        self.config.write_text(json.dumps(raw), encoding="utf-8")
+        self.window = Workbench(self.config)
+        self.editor = self.window.editor
+        self.addCleanup(self.window.deleteLater)
+
+    def test_create_edit_switch_and_reopen(self):
+        editor = self.editor
+        with patch("editor.NewLayout") as prompt:
+            prompt.return_value.count.value.return_value = 1
+            editor.new()
+        self.assertTrue(editor.dirty)
+        editor.name.setText("低浓度 1")
+        editor.table.item(0, NAME).setText("示例材料")
+        editor.table.item(0, CONCENTRATION).setText("0.05%")
+        self.assertFalse(self.window.start.isEnabled())
+        editor.save()
+        self.assertTrue(self.window.start.isEnabled())
+        self.assertEqual(self.window.batch.count(), 1)
+        self.assertEqual(self.window.batch.currentText(), "I")
+        self.assertEqual(editor.current["boxes"][0]["slots"][0]["odor_id"], "M001")
+        cfg, odors = self.window.settings()
+        self.assertEqual(cfg["clean_air_channel"], 12)
+        self.assertEqual(len(odors), 1)
+        self.assertEqual(odors[0]["concentration"], "0.05%")
+        saved = editor.current["id"]
+        reopened = Workbench(self.config)
+        self.addCleanup(reopened.deleteLater)
+        self.assertEqual(reopened.editor.current["id"], saved)
+        editor.select(editor.versions.findData("original"))
+        self.assertEqual(len(self.window.settings()[1]), 11)
+        editor.select(editor.versions.findData(saved))
+        self.assertEqual(editor.table.item(0, NAME).text(), "示例材料")
+        with self.assertRaisesRegex(ValueError, "mapping_confirmed"):
+            self.window.settings(execute=True)
+
+    def test_draft_is_not_launched_and_cancel_keeps_it(self):
+        self.editor.table.item(0, NAME).setText("编辑中")
+        with patch("editor.confirm", return_value=False):
+            self.editor.select(self.editor.versions.findData("original"))
+        self.assertEqual(self.editor.versions.currentData(), "original")
+        self.assertEqual(self.editor.table.item(0, NAME).text(), "编辑中")
+        with self.assertRaisesRegex(ValueError, "先保存"):
+            self.window.settings()
+
+    def test_twenty_materials_run_as_eleven_then_nine_on_the_same_physical_channels(self):
+        win = self.window
+        with patch("editor.NewLayout") as prompt:
+            prompt.return_value.count.value.return_value = 20
+            self.editor.new()
+        for row in range(20):
+            self.editor.table.item(row, NAME).setText(f"气味 {row+1}")
+        self.editor.save()
+        for batch, start, count in (("I", 1, 11), ("II", 12, 9)):
+            win.batch.setCurrentText(batch)
+            cfg, odors = win.settings()
+            self.assertEqual(cfg["clean_air_channel"], 12)
+            self.assertEqual([o["channel"] for o in odors], list(range(1, count+1)))
+            self.assertEqual([o["operator_label"] for o in odors],
+                             [f"气味 {n}" for n in range(start, start+count)])
+
+    def test_launch_binds_profile_and_resets_real_state(self):
+        win = self.window
+        win.subject.setText("T 01")
+        win.task.setCurrentIndex(1)
+        win.mode.setCurrentIndex(1)
+        win.record.setChecked(True)
+        win.mapping.setChecked(True)
+        win.calibration.setChecked(True)
+        win.repeats.setValue(2)
+        with patch("workbench.confirm", return_value=True), patch.object(win, "launch") as launch:
+            win.run_task()
+        argv = launch.call_args.args[0]
+        self.assertEqual(argv[0], "memory")
+        self.assertIn("--participant=T 01", argv)
+        self.assertIn("--record-respiration", argv)
+        self.assertIn("--execute", argv)
+        self.assertEqual(argv[argv.index("--profile")+1], "original")
+        self.assertIn("--batch=II", argv)
+        self.assertIn("--no-practice", argv)
+        self.assertEqual(win.mode.currentIndex(), 0)
+        self.assertFalse(win.record.isChecked())
+        self.assertFalse(win.calibration.isChecked())
+        cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertNotIn("participant", cfg)
+        self.assertFalse(cfg["execute_hardware"])
+        self.assertFalse(cfg["mapping_confirmed"])
+        self.assertEqual(cfg["repeats"], 2)
+
+    def test_window_and_help_show_the_packaged_version(self):
+        version = (ROOT / "VERSION").read_text(encoding="utf-8-sig").strip()
+        win = self.window
+        self.assertIn(f"Odor Rating Pilot {version}", win.windowTitle())
+        win.resize(1220, 800)
+        win.show()
+        self.app.processEvents()
+        self.assertIn("v" + version, win.guide_button.text())
+        win.resize(820, 570)
+        self.app.processEvents()
+        self.assertIn("v" + version, win.guide_button.toolTip())
+        self.assertIn("v" + version, win.guide_button.accessibleName())
+        with patch("workbench.G.QDesktopServices.openUrl") as open_url:
+            win.guide_button.click()
+        self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), ROOT / "README.md")
+        win.close()
+
+    def test_practice_defaults_follow_batch_and_manual_choice_is_sent(self):
+        win = self.window
+        self.assertFalse(win.practice.isChecked())  # Saved starting batch II.
+        win.subject.setText("练习验证")
+        for batch, default in (("I", True), ("II", False)):
+            win.batch.setCurrentText(batch)
+            self.assertEqual(win.practice.isChecked(), default)
+            for checked in (default, not default):
+                win.practice.setChecked(checked)
+                with patch.object(win, "launch") as launch:
+                    win.run_task()
+                flags = launch.call_args.args[0]
+                self.assertEqual("--practice" in flags, checked)
+                self.assertEqual("--no-practice" in flags, not checked)
+                self.assertIn("--simulate", flags)
+        self.assertNotIn("practice", json.loads(self.config.read_text(encoding="utf-8")))
+
+    def test_monitor_hint_describes_split_screen_or_windowed_layout(self):
+        win = self.window
+        win.subject_screen.setCurrentIndex(0)
+        win.view.setChecked(True)
+        win.signal.setChecked(True)
+        self.assertIn("窗口模式", win.monitor_hint.text())
+        win.subject_screen.addItem("外接演示屏", "test-secondary")
+        win.subject_screen.setCurrentIndex(win.subject_screen.count()-1)
+        self.assertIn("上下分区", win.monitor_hint.text())
+        self.assertIn("铺满主试屏", win.monitor_hint.text())
+        self.assertIn("模拟", win.monitor_hint.text())
+
+    def test_demo_starts_without_overwriting_lab_version_or_enabling_recording(self):
+        win = self.window
+        before = self.config.read_bytes()
+        shutil.copyfile(ROOT/"config/profiles/demo20.json", self.config.parent/"profiles/demo20.json")
+        self.editor.reload()
+        win.show_demo()
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.editor.table.rowCount(), 20)
+        self.assertEqual(win.batch.currentText(), "I")
+        self.assertEqual(len(win.settings()[1]), 11)
+        win.batch.setCurrentText("II")
+        self.assertEqual(len(win.settings()[1]), 9)
+        self.assertTrue(win.view.isChecked() and win.signal.isChecked())
+        win.mode.setCurrentIndex(1)
+        self.assertFalse(win.signal.isChecked() or win.record.isChecked())
+
+    def test_switching_on_single_display_monitor_is_windowed_and_never_reads_serial_in_demo(self):
+        win = self.window
+        win.subject.setText("DEMO")
+        win.subject_screen.setCurrentIndex(0)
+        self.assertFalse(win.view.isChecked() or win.signal.isChecked())
+        win.fullscreen.setChecked(True)
+        win.view.setChecked(True)
+        win.signal.setChecked(True)
+        self.assertFalse(win.fullscreen.isChecked())
+        self.assertFalse(win.record.isEnabled())
+        with patch.object(win, "launch") as launcher:
+            win.run_task()
+        args = launcher.call_args.args[0]
+        self.assertTrue({"--view", "--signal", "--simulate"}.issubset(args))
+        self.assertNotIn("--record-respiration", args)
+        self.assertNotIn("--execute", args)
+
+    def test_real_monitor_cannot_cover_participant_and_record_only_can_run(self):
+        win = self.window
+        win.subject.setText("TEST")
+        win.subject_screen.setCurrentIndex(0)
+        win.mode.setCurrentIndex(1)
+        win.signal.setChecked(True)
+        self.assertTrue(win.record.isChecked())
+        self.assertFalse(win.record.isEnabled())
+        win.mapping.setChecked(True)
+        win.calibration.setChecked(True)
+        with patch.object(W.QMessageBox, "warning") as warning, patch.object(win, "launch") as launch:
+            win.run_task()
+            launch.assert_not_called()
+            self.assertIn("两块", warning.call_args.args[-1])
+        win.signal.setChecked(False)
+        self.assertTrue(win.record.isEnabled())
+        with patch("workbench.confirm", return_value=True), patch.object(win, "launch") as launch:
+            win.run_task()
+        args = launch.call_args.args[0]
+        self.assertIn("--record-respiration", args)
+        self.assertNotIn("--signal", args)
+
+    def test_main_navigation_editor_and_draft_actions(self):
+        win, editor = self.window, self.editor
+        win.show()
+        self.app.processEvents()
+        self.assertTrue(editor.proceed.isVisible())
+        self.assertFalse(editor.name.isVisible() or editor.save_button.isVisible())
+        editor.sheet_group.button(1).click()
+        self.assertEqual(editor.pages.currentIndex(), 1)
+        self.assertTrue(editor.export_button.isVisible())
+        editor.sheet_group.button(0).click()
+        editor.copy_button.click()
+        self.assertTrue(editor.name.isVisible() and editor.save_button.isVisible())
+        self.assertFalse(editor.proceed.isVisible() or editor.versions.isVisible())
+        self.assertFalse(win.start.isEnabled())
+        with patch("editor.confirm", return_value=True):
+            editor.cancel_button.click()
+        self.assertFalse(editor.dirty)
+        editor.proceed.click()
+        self.assertEqual(win.tabs.currentIndex(), 1)
+        self.assertTrue(win.nav[1][0].isChecked())
+        self.assertTrue(win.start.isVisible())
+        win.nav[0][0].click()
+        self.assertEqual(win.tabs.currentIndex(), 0)
+        win.close()
+
+    def test_disclosures_keep_hardware_confirmations_separate(self):
+        win = self.window
+        win.show()
+        win.nav[1][0].click()
+        self.assertFalse(win.numbers["delay_ms"].isVisible())
+        self.assertFalse(win.port.isVisible() or win.mapping.isVisible() or win.record.isVisible())
+        win.timing_toggle.click()
+        win.screen_toggle.click()
+        self.assertTrue(win.numbers["delay_ms"].isVisible() and win.subject_screen.isVisible())
+        win.timing_toggle.click()
+        win.mode.setCurrentIndex(1)
+        self.assertTrue(win.port.isVisible() and win.mapping.isVisible() and win.calibration.isVisible())
+        self.assertFalse(win.calibration.isChecked() or win.mapping.isChecked())
+        win.nav[2][0].click()
+        self.assertFalse(win.device_port.isVisible() or win.log.isVisible())
+        win.check_toggle.click()
+        self.assertTrue(win.device_port.isVisible())
+        win.log_toggle.click()
+        self.assertTrue(win.log.isVisible())
+        with patch("workbench.C.QProcess.startDetached", return_value=(True, 999)) as start:
+            win.waveform_demo()
+            self.assertEqual(start.call_args.args[1][-2:], ["observer", "--demo"])
+        win.close()
+
+    def test_child_process_simulated_check_in_chinese_path(self):
+        win = self.window
+        log = self.config.parent/"通道 12.csv"
+        with patch.object(W.QMessageBox, "warning") as warning:
+            win.launch(["check", "--simulate", "--config", str(self.config),
+                        "--log", str(log), "--channel", "12", "--port="])
+            process = win.process
+            self.assertTrue(process.waitForFinished(30000))
+            self.app.processEvents()
+            warning.assert_not_called()
+        self.assertIsNone(win.process)
+        self.assertTrue(win.tabs.isEnabled())
+        self.assertIn("演练结束", win.log.toPlainText())
+        self.assertIn("0x32", log.read_text(encoding="utf-8-sig"))
+
+    def test_twelve_physical_channels_and_no_higher_options(self):
+        win = self.window
+        self.assertEqual(win.channel.count(), 13)
+        win.channel.setCurrentIndex(12)
+        with patch.object(win, "launch") as launch:
+            win.diagnose(False)
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[argv.index("--channel")+1], "12")
+
+    def test_manual_changeover_never_starts_next_batch_or_reuses_confirmations(self):
+        win = self.window
+        win.subject.setText("S25")
+        win.batch.setCurrentText("I")
+        win.mode.setCurrentIndex(1)
+        win.mapping.setChecked(True)
+        win.calibration.setChecked(True)
+        with patch("workbench.confirm", return_value=True), patch.object(win, "launch") as launch:
+            win.advance_batch()
+            launch.assert_not_called()
+        self.assertEqual(win.subject.text(), "S25")
+        self.assertEqual(win.batch.currentText(), "II")
+        self.assertFalse(win.practice.isChecked())
+        self.assertFalse(win.mapping.isChecked())
+        self.assertFalse(win.calibration.isChecked())
+        self.assertEqual(win.mode.currentIndex(), 0)
+        self.assertIn("C 盒", win.run_summary.text())
+        self.assertIn("D 盒", win.run_summary.text())
+        self.assertEqual(len(win.settings()[1]), 10)
+        win.advance_batch()
+        self.assertEqual(win.subject.text(), "")
+        self.assertEqual(win.batch.currentText(), "I")
+        self.assertTrue(win.practice.isChecked())

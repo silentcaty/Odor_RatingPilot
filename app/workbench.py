@@ -1,0 +1,794 @@
+"""Chinese operator console. Experiments and device tools run in isolated processes."""
+from __future__ import annotations
+
+import codecs
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+
+from editor import Choice, MaterialEditor, button, confirm, row
+from hardware import check_channel
+from profiles import CHANNELS, DEFAULT_CONFIG, ROOT, connection_summary, layout as box_layout, ROLES
+from protocol import load_protocol, number, trial_order, unmapped_channels
+from settings import NUMERIC_FIELDS, write_defaults
+from theme import STYLE, CheckBox, CountBox, icon, label, separator, setup_theme
+
+
+def choice(*items):
+    field = Choice()
+    field.addItems(items)
+    return field
+
+
+def scrollable(widget):
+    area = W.QScrollArea()
+    area.setFrameShape(W.QFrame.NoFrame)
+    area.setWidgetResizable(True)
+    area.setWidget(widget)
+    area.viewport().setAutoFillBackground(False)
+    return area
+
+
+class StatusLine(W.QLabel):
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
+def card():
+    panel = W.QFrame()
+    panel.setObjectName("card")
+    body = W.QVBoxLayout(panel)
+    body.setContentsMargins(18, 15, 18, 15)
+    body.setSpacing(12)
+    return panel, body
+
+
+def field_row(title, field, width=85):
+    caption = label(title, "field")
+    caption.setFixedWidth(width)
+    layout = row(caption, field)
+    layout.setStretch(1, 1)
+    return layout
+
+
+def disclosure(title, content, subtitle=""):
+    box = W.QWidget()
+    layout = W.QVBoxLayout(box)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(9)
+    toggle = button(title, None, "expand")
+    toggle.setCheckable(True)
+    toggle.setIconSize(C.QSize(15, 15))
+    toggle.setIcon(icon("forward", "#77777e"))
+    info = label(subtitle)
+    info.setAlignment(C.Qt.AlignRight | C.Qt.AlignVCenter)
+    info.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+    line = row(toggle, info)
+    line.setStretch(1, 1)
+    layout.addLayout(line)
+    content.hide()
+    layout.addWidget(content)
+
+    def change(opened):
+        toggle.setIcon(icon("down" if opened else "forward", "#77777e"))
+        info.setVisible(not opened)
+        content.setVisible(opened)
+
+    toggle.toggled.connect(change)
+    return box, toggle, info
+
+
+def counter(value):
+    field = CountBox()
+    field.setRange(1, 9999)
+    field.setValue(value)
+    return field
+
+
+class Workbench(W.QMainWindow):
+    def __init__(self, config=DEFAULT_CONFIG):
+        super().__init__()
+        self.config = Path(config)
+        version = (ROOT / "VERSION").read_text(encoding="utf-8-sig").strip()
+        self.setWindowTitle(f"气味评分实验  ·  主试控制台  ·  Odor Rating Pilot {version}")
+        mark = icon("logo")
+        self.setWindowIcon(mark)
+        window = W.QWidget()
+        window.setObjectName("canvas")
+        self.setCentralWidget(window)
+        shell = W.QHBoxLayout(window)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        self.sidebar = W.QFrame()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(192)
+        side = W.QVBoxLayout(self.sidebar)
+        side.setContentsMargins(12, 25, 12, 17)
+        side.setSpacing(5)
+        shell.addWidget(self.sidebar)
+        badge = W.QLabel()
+        badge.setPixmap(mark.pixmap(34, 34))
+        self.brand = W.QWidget()
+        names = W.QVBoxLayout(self.brand)
+        names.setContentsMargins(0, 0, 0, 0)
+        names.setSpacing(2)
+        names.addWidget(label("气味评分", "brand"))
+        names.addWidget(label("主试控制台", "caption"))
+        brand = row(badge, self.brand)
+        brand.setContentsMargins(5, 0, 0, 0)
+        brand.setStretch(1, 1)
+        side.addLayout(brand)
+        side.addSpacing(28)
+        self.side_section = label("实验", "sideTitle")
+        side.addWidget(self.side_section)
+        self.tabs = W.QStackedWidget()
+        self.nav = []
+        self.nav_group = W.QButtonGroup(self)
+        for index, (kind, title) in enumerate((("sheet","味源盒与分批"), ("task","评分与记忆"),
+                                              ("signal","设备与呼吸"))):
+            action = button(title, lambda _, i=index: self.tabs.setCurrentIndex(i), "nav")
+            action.setCheckable(True)
+            action.setIconSize(C.QSize(20,20))
+            action.setAccessibleName(title)
+            action.setToolTip(title)
+            self.nav_group.addButton(action)
+            side.addWidget(action)
+            self.nav.append((action, kind, title))
+        side.addStretch(1)
+        self.data_button = button("数据目录", self.open_data, "utility")
+        guide = f"使用说明  v{version}"
+        self.guide_button = button(guide, lambda: G.QDesktopServices.openUrl(
+            C.QUrl.fromLocalFile(str(ROOT / "README.md"))), "utility")
+        side.addWidget(separator())
+        side.addSpacing(5)
+        self.tools = [(self.data_button, "folder", "数据目录"), (self.guide_button, "manual", guide)]
+        for action, kind, title in self.tools:
+            action.setIcon(icon(kind,"#64646c"))
+            action.setIconSize(C.QSize(19,19))
+            action.setAccessibleName(title)
+            action.setToolTip(title)
+            side.addWidget(action)
+
+        content = W.QVBoxLayout()
+        content.setSpacing(0)
+        shell.addLayout(content, 1)
+        content.addWidget(self.tabs, 1)
+        self.editor = MaterialEditor(self.config)
+        self.editor.proceed.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.tabs.addWidget(self.editor)
+        self.tabs.addWidget(self.make_run_page())
+        self.tabs.addWidget(scrollable(self.make_devices_page()))
+        self.status = StatusLine()
+        self.status.setWordWrap(True)
+        self.status.setObjectName("status")
+        self.status.setTextFormat(C.Qt.PlainText)
+        self.stop_folder = None
+        self.stop = button("停止检查并关阀", self.stop_check, "real")
+        self.stop.hide()
+        footer = row(self.status, self.stop)
+        footer.setStretch(0, 1)
+        content.addLayout(footer)
+        self.process = None
+        self.running_batch = False
+        self.editor.changed.connect(self.profile_changed)
+        self.tabs.currentChanged.connect(self.refresh)
+        self.profile_changed()
+        screen = W.QApplication.primaryScreen().availableGeometry()
+        self._compact = None
+        self.resize(min(1220, max(750, screen.width()-38)), min(900, max(515, screen.height()-62)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = event.size().width() < 925
+        if compact != self._compact:
+            self._compact = compact
+            self.sidebar.setFixedWidth(68 if compact else 192)
+            self.brand.setVisible(not compact)
+            self.side_section.setVisible(not compact)
+            for action, _, title in self.nav + self.tools:
+                action.setText("" if compact else "  " + title)
+        pad = 18 if event.size().width() < 1060 else 32
+        self.editor.layout().setContentsMargins(pad, 22, pad, 16)
+        self._run_frame.setContentsMargins(pad, 22, pad, 19)
+        self._device_layout.setContentsMargins(pad, 22, pad, 20)
+        self.editor.table.verticalHeader().setDefaultSectionSize(
+            max(27, min(32, (event.size().height()-257)//20)))
+
+    def show_demo(self):
+        """Open the example without changing the lab's active material version."""
+        version = self.editor.profiles.get("demo20")
+        if version:
+            self.editor.versions.setCurrentIndex(self.editor.versions.findData("demo20"))
+            self.editor.show_version(version)
+            self.batch.setCurrentIndex(0)
+        self.mode.setCurrentIndex(0)
+        self.view.setChecked(True)
+        self.signal.setChecked(True)
+        self.subject.setPlaceholderText("演示可填 TEST01")
+        self.status.setText("")
+
+    def open_data(self):
+        folder = ROOT / "data"
+        folder.mkdir(exist_ok=True)
+        G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(folder)))
+
+    def make_run_page(self):
+        cfg = json.loads(self.config.read_text(encoding="utf-8-sig"))
+        page = W.QWidget()
+        frame = self._run_frame = W.QVBoxLayout(page)
+        frame.setContentsMargins(30, 22, 30, 19)
+        frame.setSpacing(15)
+        self.mode = choice("演示模式", "真实控制")
+        self.mode.setMinimumWidth(124)
+        frame.addLayout(row(label("实验准备", "title"), None, label("运行模式"), self.mode))
+
+        content = W.QWidget()
+        content.setObjectName("paper")
+        layout = W.QVBoxLayout(content)
+        layout.setContentsMargins(0, 6, 6, 5)
+        layout.setSpacing(15)
+        area = scrollable(content)
+        frame.addWidget(area, 1)
+
+        self.run_summary = label("", "muted")
+        self.run_summary.setWordWrap(True)
+        self.batch = Choice()
+        self.batch.setMinimumWidth(92)
+        self.batch.currentIndexChanged.connect(self.batch_changed)
+        self.practice = CheckBox("评分练习（仅清洁空气）")
+        self.practice.setToolTip("I 批默认练习，后续批次默认跳过。可单独调整当前批次。")
+        self.next_batch = CheckBox("完成后提示换盒")
+        self.next_batch.setChecked(True)
+        self.task = choice("四维评分", "四维评分 + 记忆筛选")
+        self.subject, self.room = W.QLineEdit(), choice("1", "2")
+        self.subject.setPlaceholderText("填写被试编号")
+        self.subject.setClearButtonEnabled(True)
+        self.room.setMinimumWidth(68)
+        self.room.setFixedWidth(108)
+        self.fullscreen = CheckBox("被试全屏")
+        self.fullscreen.setChecked(cfg["fullscreen"])
+        self.record = CheckBox("同步采集呼吸信号")
+        self.port = W.QLineEdit(cfg["port"] or "")
+        self.port.setPlaceholderText("留空自动查找，或填写 COM 口")
+        self.mapping = CheckBox("已核对本版本的瓶子、通道与空气管路")
+        self.calibration = CheckBox("已核对鼻端实测延迟与本次设置")
+
+        main, fields = card()
+        fields.addLayout(row(label("本次任务", "section"), None,
+                             button("查看接管表", self.show_connections, "quiet")))
+        room_label = label("房间", "field")
+        room_label.setFixedWidth(58)
+        identity = row(field_row("被试编号", self.subject, 72), room_label, self.room)
+        identity.setSpacing(16)
+        identity.setStretch(0, 1)
+        fields.addLayout(identity)
+        self.batch.setFixedWidth(108)
+        batch_label = label("运行批次", "field")
+        batch_label.setFixedWidth(58)
+        task = row(field_row("评分任务", self.task, 72), batch_label, self.batch)
+        task.setSpacing(16)
+        task.setStretch(0, 1)
+        fields.addLayout(task)
+        fields.addWidget(separator())
+        summary = row(self.run_summary, self.practice, self.next_batch)
+        summary.setSpacing(18)
+        summary.setStretch(0, 1)
+        fields.addLayout(summary)
+        layout.addWidget(main)
+
+        self.real_box, real = card()
+        real.addWidget(label("真机核对", "section"))
+        real.addLayout(field_row("仪器串口", self.port, 72))
+        real.addWidget(self.mapping)
+        real.addWidget(self.calibration)
+        layout.addWidget(self.real_box)
+
+        self.view = CheckBox("被试画面与按键")
+        self.signal = CheckBox("呼吸波形与阶段标记")
+        self.subject_screen, self.observer_screen = Choice(), Choice()
+        for i, screen in enumerate(W.QApplication.screens()):
+            size = screen.geometry()
+            name = screen.name()
+            display = f"{i+1}  {name.rsplit(chr(92), 1)[-1]}  {size.width()} × {size.height()}"
+            for combo in (self.subject_screen, self.observer_screen):
+                combo.addItem(display, name)
+        if self.subject_screen.count() > 1:
+            self.subject_screen.setCurrentIndex(1)
+        watch, body = card()
+        body.addLayout(row(label("主试监看", "section"), None,
+                           button("波形演示", self.waveform_demo, "quiet")))
+        flags = row(self.view, self.signal, self.record, None)
+        flags.setSpacing(24)
+        body.addLayout(flags)
+        self.monitor_hint = label("")
+        self.monitor_hint.setWordWrap(True)
+        body.addWidget(self.monitor_hint)
+        layout.addWidget(watch)
+
+        screens, screen_layout = card()
+        screen_layout.addLayout(field_row("被试屏", self.subject_screen))
+        screen_layout.addLayout(field_row("主试屏", self.observer_screen))
+        screen_layout.addWidget(self.fullscreen)
+        group, self.screen_toggle, self.screen_summary = disclosure("显示器设置", screens)
+        layout.addWidget(group)
+        layout.addWidget(separator())
+
+        timing, form = card()
+        titles = {"white_s":"白十字", "yellow_s":"黄十字准备", "green_s":"绿十字吸气",
+                  "inter_trial_s":"试次间隔（含评分）", "delay_ms":"提前开阀"}
+        self.numbers = {}
+        grid = W.QGridLayout()
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(10)
+        for n, (key, title) in enumerate(NUMERIC_FIELDS):
+            self.numbers[key] = field = W.QLineEdit(str(cfg[key]))
+            field.setToolTip(title)
+            field.setAccessibleName(title)
+            field.setTextMargins(0, 0, 34, 0)
+            field.setMinimumWidth(74)
+            unit = label("毫秒" if key == "delay_ms" else "秒")
+            unit.setAttribute(C.Qt.WA_TransparentForMouseEvents)
+            suffix = W.QHBoxLayout(field)
+            suffix.setContentsMargins(0, 0, 11, 0)
+            suffix.addStretch(1)
+            suffix.addWidget(unit)
+            grid.addLayout(field_row(titles[key], field, 103 if n % 2 == 0 else 136), n//2, n%2)
+            field.textChanged.connect(lambda: self.calibration.setChecked(False))
+        self.repeats = counter(cfg["repeats"])
+        self.random = CheckBox("每轮随机顺序")
+        self.random.setChecked(cfg["randomize"])
+        grid.addLayout(field_row("重复轮数",self.repeats,136),2,1)
+        grid.setColumnStretch(0,1)
+        grid.setColumnStretch(1,1)
+        form.addLayout(grid)
+        form.addLayout(row(self.random, None, button("保存参数", self.save_settings)))
+        note = label("试次间隔从绿十字结束起算。已填写的通道实测延迟优先。")
+        note.setWordWrap(True)
+        form.addWidget(note)
+        group, self.timing_toggle, self.timing_summary = disclosure("时序与顺序", timing)
+        layout.addWidget(group)
+        layout.addStretch(1)
+        for field in (self.view, self.signal):
+            field.toggled.connect(self.monitor_changed)
+        for combo in (self.subject_screen, self.observer_screen):
+            combo.currentIndexChanged.connect(self.monitor_changed)
+        self.fullscreen.toggled.connect(self.describe_settings)
+        self.random.toggled.connect(self.describe_settings)
+        self.repeats.valueChanged.connect(self.describe_settings)
+        for field in self.numbers.values():
+            field.textChanged.connect(self.describe_settings)
+        self.start = button("开始演示", self.run_task, "primary")
+        self.start.setIcon(icon("play", "#ffffff"))
+        self.start.setMinimumWidth(138)
+        self.run_notice = label("")
+        self.run_notice.setWordWrap(True)
+        frame.addWidget(separator())
+        actions = row(self.run_notice, button("预览试次顺序", self.preview), self.start)
+        actions.setStretch(0, 1)
+        actions.setSpacing(13)
+        frame.addLayout(actions)
+        self.mode.currentIndexChanged.connect(self.mode_changed)
+        self.port.textChanged.connect(lambda: self.mapping.setChecked(False))
+        self.mode_changed()
+        return page
+
+    def describe_settings(self):
+        fullscreen = "全屏" if self.fullscreen.isChecked() else "窗口"
+        subject, observer = self.subject_screen.currentIndex()+1, self.observer_screen.currentIndex()+1
+        watch = f"    主试屏 {observer}" if self.view.isChecked() or self.signal.isChecked() else ""
+        self.screen_summary.setText(f"被试屏 {subject} · {fullscreen}{watch}")
+        order = "随机" if self.random.isChecked() else "按材料顺序"
+        self.timing_summary.setText(f'{order}  ·  {self.repeats.value()} 轮  ·  间隔 {self.numbers["inter_trial_s"].text()} 秒')
+        self.timing_summary.setToolTip(self.timing_summary.text())
+
+    def make_devices_page(self):
+        page = W.QWidget()
+        page.setObjectName("paper")
+        layout = self._device_layout = W.QVBoxLayout(page)
+        layout.setContentsMargins(30, 22, 30, 20)
+        layout.setSpacing(16)
+        layout.addLayout(row(label("设备与呼吸", "title"), None, button("波形演示", self.waveform_demo, "primary")))
+        layout.addSpacing(4)
+
+        watch, body = card()
+        body.addWidget(label("呼吸信号", "section"))
+        for i, (title, tip, name, action) in enumerate((
+            ("空闲监视", "独占串口，只接收信号。开始实验前请关闭。", "只读监视", self.monitor),
+            ("实验镜像", "读取最近的实验记录，不占用仪器串口。", "查看镜像", lambda: self.launch(["mirror"])))):
+            if i:
+                body.addWidget(separator())
+            desc = W.QVBoxLayout()
+            desc.setSpacing(4)
+            desc.addWidget(label(title, "field"))
+            note = label(tip)
+            note.setWordWrap(True)
+            desc.addWidget(note)
+            item = row(desc, button(name, action))
+            item.setStretch(0,1)
+            body.addLayout(item)
+        layout.addWidget(watch)
+        self.device_port = W.QLineEdit(self.port.text())
+        self.device_port.setPlaceholderText("自动查找")
+        self.device_port.textChanged.connect(self.port.setText)
+        self.port.textChanged.connect(self.device_port.setText)
+        self.channel = choice("全部 CH1–12", *(f"CH{ch}" for ch in CHANNELS))
+        self.duration, self.gap = W.QLineEdit("2"), W.QLineEdit("2")
+        self.rounds = counter(1)
+        checks, fields = card()
+        first = row(field_row("仪器串口", self.device_port), field_row("检查通道", self.channel))
+        first.setStretch(0, 1)
+        first.setStretch(1, 1)
+        first.setSpacing(22)
+        fields.addLayout(first)
+        second = row("每路打开（秒）", self.duration, "间隔（秒）", self.gap, "轮数", self.rounds)
+        for col in (1, 3, 5):
+            second.setStretch(col, 1)
+        fields.addLayout(second)
+        warning = label("真机会开关阀门，请先断开被试管路。", "attention")
+        warning.setWordWrap(True)
+        final = row(warning, button("演练检查", lambda: self.diagnose(False)),
+                    button("真机检查…", lambda: self.diagnose(True), "warning"))
+        final.setStretch(0,1)
+        fields.addLayout(final)
+        group, self.check_toggle, _ = disclosure("逐路检查", checks, "设备维护")
+        layout.addWidget(group)
+        layout.addWidget(separator())
+        self.log = W.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(2000)
+        self.log.setPlaceholderText("操作完成后可在此查看记录。")
+        self.log.setMinimumHeight(145)
+        group, self.log_toggle, _ = disclosure("运行日志", self.log)
+        layout.addWidget(group)
+        layout.addStretch(1)
+        return page
+
+    def waveform_demo(self):
+        args = ["-X", "utf8", "-B", str(ROOT / "run.py"), "observer", "--demo"]
+        launched, _ = C.QProcess.startDetached(sys.executable, args, str(ROOT))
+        if not launched:
+            W.QMessageBox.warning(self, "波形演示", "无法打开波形演示，请先执行环境检查。")
+
+    def profile_changed(self):
+        self.batch.blockSignals(True)
+        self.batch.clear()
+        if not self.editor.dirty:
+            profile = self.editor.current
+            self.batch.addItems([pair["batch"] for pair in profile["batches"]])
+            cfg = json.loads(self.config.read_text(encoding="utf-8-sig"))
+            self.batch.setCurrentText(cfg.get("batch", ""))
+        self.batch.blockSignals(False)
+        self.batch_changed()
+
+    def batch_changed(self):
+        self.practice.setChecked(self.batch.currentText() == "I")
+        self.mode.setCurrentIndex(0)
+        self.mode_changed()
+        self.refresh()
+
+    def show_connections(self):
+        if self.editor.dirty:
+            W.QMessageBox.information(self, "接管表", "请先保存或还原味源盒设置。")
+            return
+        name = self.batch.currentText()
+        profile = self.editor.current
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle(f"{name} 批接管表 · {profile['name']}")
+        dialog.resize(830, 525)
+        layout = W.QVBoxLayout(dialog)
+        layout.addWidget(W.QLabel(connection_summary(profile, name)))
+        table = W.QTableWidget(12, 6)
+        table.setHorizontalHeaderLabels(["味源盒", "瓶号", "用途", "序号", "名称", "浓度"])
+        table.setVerticalHeaderLabels([f"CH{i}" for i in CHANNELS])
+        table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        for i, item in enumerate(box_layout(profile, name)):
+            cells = (item["box_name"], item["bottle_id"], ROLES.get(item["role"], "空瓶"), item["material_number"],
+                     item["operator_label"], item["concentration"] + item["unit"])
+            for j, value in enumerate(cells):
+                table.setItem(i, j, W.QTableWidgetItem(str(value)))
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table)
+        layout.addWidget(button("关闭", dialog.accept))
+        dialog.exec_()
+
+    def mode_changed(self):
+        real = self.mode.currentIndex() == 1
+        self.real_box.setVisible(real)
+        self.record.setVisible(real)
+        self.run_notice.setText("本次将控制仪器" if real else "演示模式不会连接仪器")
+        if real:
+            # Opting into an illustrative trace must never opt into sensor recording.
+            self.signal.setChecked(False)
+        for field in (self.record, self.mapping, self.calibration):
+            field.setChecked(False)
+            field.setEnabled(real)
+        if real:
+            self.fullscreen.setChecked(True)
+        self.monitor_changed()
+        self.start.setText("开始真实实验…" if real else "开始演示")
+        self.start.setObjectName("real" if real else "primary")
+        self.start.style().unpolish(self.start)
+        self.start.style().polish(self.start)
+
+    def monitor_changed(self):
+        real = self.mode.currentIndex() == 1
+        looking = self.view.isChecked() or self.signal.isChecked()
+        same = self.observer_screen.currentIndex() == self.subject_screen.currentIndex()
+        self.observer_screen.setEnabled(looking)
+        self.fullscreen.setEnabled(not real and not (looking and same))
+        if looking and same and not real:
+            self.fullscreen.setChecked(False)
+        if real and self.signal.isChecked():
+            self.record.setChecked(True)
+        self.record.setEnabled(real and not self.signal.isChecked())
+        if real and same:
+            hint = "真机监看需选择不同的主试屏和被试屏。单屏可单独采集呼吸。"
+        else:
+            hint = ("单屏监看使用窗口模式。" if same else
+                    "双屏同时监看时，画面与波形上下分区，铺满主试屏。")
+            hint += "监看波形会自动开启采集，关闭监看不影响记录。" if real else "演示波形为模拟信号。"
+        self.monitor_hint.setText(hint)
+        self.describe_settings()
+
+    def refresh(self):
+        self.start.setEnabled(not self.editor.dirty)
+        if self.editor.dirty:
+            self.run_summary.setText("材料有未保存的修改，请到“味源盒与分批”另存为新版本或还原。")
+        else:
+            profile = self.editor.current
+            rows = box_layout(profile, self.batch.currentText())
+            count = sum(r["role"] == "odor" for r in rows)
+            self.run_summary.setText(f'{profile["name"]}  ·  {count} 种气味  ·  {rows[0]["box_name"]} 和 {rows[6]["box_name"]}')
+            self.run_summary.setToolTip(connection_summary(profile, self.batch.currentText()))
+        self.status.setText("")
+        for index, (action, kind, _) in enumerate(self.nav):
+            selected = index == self.tabs.currentIndex()
+            action.setChecked(selected)
+            action.setIcon(icon(kind, "#ffffff" if selected else "#0074eb"))
+
+    def settings(self, *, execute=False):
+        if self.editor.dirty:
+            raise ValueError("请先保存或还原材料版本。")
+        values = {key: field.text() for key, field in self.numbers.items()}
+        values.update(batch=self.batch.currentText(), fullscreen=self.fullscreen.isChecked(), port=self.port.text().strip() or None,
+                      repeats=self.repeats.value(), randomize=self.random.isChecked(),
+                      mapping_confirmed=self.mapping.isChecked(), delay_calibrated=self.calibration.isChecked())
+        cfg, odors = load_protocol(self.config, execute, values, profile_id=self.editor.current["id"])
+        if cfg["material_profile"] != self.editor.current:
+            raise ValueError("材料文件已在其他地方修改，请还原并重新核对。")
+        return cfg, odors
+
+    def save_settings(self):
+        try:
+            cfg, _ = self.settings()
+            write_defaults(self.config, cfg)
+            self.status.setText("参数已保存。被试编号、真实模式与核对状态不会保存。")
+        except (OSError, ValueError) as exc:
+            W.QMessageBox.warning(self, "保存参数失败", str(exc))
+
+    def preview(self):
+        try:
+            cfg, odors = self.settings()
+        except (OSError, ValueError) as exc:
+            W.QMessageBox.warning(self, "无法预览", str(exc))
+            return
+        subject = self.subject.text().strip()
+        _, order = trial_order(odors, subject or "PREVIEW", self.task_name(), cfg)
+        lines = [f'{self.editor.current["name"]}    {cfg["batch"]} 批    共 {len(order)} 个试次',
+                 "编号 " + subject if subject else "示例顺序。填写被试编号后可预览本次实际顺序。"]
+        if unmapped_channels(cfg, odors):
+            lines.append("含未核实指令的通道，仅可演示。")
+        for i, item in enumerate(order, 1):
+            lines.append(f'{i:02}   CH{item["channel"]:02}   {item["bottle_id"]}   材料 {item["material_number"]}   {item["operator_label"]}   '
+                         f'{item["concentration"]}{item["unit"]}     提前 {item["effective_delay_ms"]:g} ms')
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle("试次顺序预览 · 仅供主试核对")
+        dialog.resize(630, 470)
+        layout = W.QVBoxLayout(dialog)
+        display = W.QPlainTextEdit()
+        display.setReadOnly(True)
+        display.setPlainText("\n".join(lines))
+        layout.addWidget(display)
+        layout.addWidget(button("关闭", dialog.accept))
+        dialog.exec_()
+
+    def task_name(self):
+        return ("dimensions", "memory")[self.task.currentIndex()]
+
+    def run_task(self):
+        real = self.mode.currentIndex() == 1
+        subject = self.subject.text().strip()
+        try:
+            if not subject:
+                raise ValueError("请填写被试编号。")
+            if real and not self.calibration.isChecked():
+                raise ValueError("真实运行前，请核对本次全局和各通道的实测延迟。")
+            cfg, odors = self.settings(execute=real)
+            args = [self.task_name(), "--config", str(self.config), "--profile", cfg["active_profile"], "--batch="+cfg["batch"],
+                    "--participant=" + subject, "--room", self.room.currentText(),
+                    "--practice" if self.practice.isChecked() else "--no-practice"]
+            screens = [s.name() for s in W.QApplication.screens()]
+            if len(screens) > 1 and (not all(screens) or len(set(screens)) != len(screens)):
+                raise ValueError("无法区分显示器。请检查 Windows 扩展显示设置并重新打开程序。")
+            for combo in (self.subject_screen, self.observer_screen):
+                index = combo.currentIndex()
+                if not 0 <= index < len(screens) or screens[index] != combo.currentData():
+                    raise ValueError("显示器连接已改变，请保存并重启控制台后重新选屏。")
+            args += ["--subject-screen", str(self.subject_screen.currentIndex()),
+                     "--subject-display=" + self.subject_screen.currentData()]
+            if self.view.isChecked() or self.signal.isChecked():
+                if cfg["fullscreen"] and self.subject_screen.currentIndex() == self.observer_screen.currentIndex():
+                    raise ValueError("全屏监看需要两块不同的扩展屏幕。可关闭监看只采集呼吸。")
+                args += ["--observer-screen", str(self.observer_screen.currentIndex())]
+                if self.view.isChecked():
+                    args.append("--view")
+                if self.signal.isChecked():
+                    args.append("--signal")
+            if real:
+                practice = "先用清洁空气练习评分" if self.practice.isChecked() else "跳过评分练习"
+                message = (f'{self.task.currentText()}    {self.editor.current["name"]}  ·  {cfg["batch"]} 批\n'
+                           f'{connection_summary(self.editor.current, cfg["batch"])}\n'
+                           f'被试 {subject}，串口 {cfg["port"] or "自动查找"}，{practice}，共 {len(odors)*cfg["repeats"]} 个试次。\n'
+                           f'呼吸采集{"开启" if self.record.isChecked() else "关闭"}，'
+                           f'被试画面监看{"开启" if self.view.isChecked() else "关闭"}。\n'
+                           "确认连接仪器并开始真实控制？")
+                if not confirm(self, "真实实验", message):
+                    return
+                args += ["--execute", "--confirm-mapping", "--confirm-delay"]
+                if self.record.isChecked():
+                    args.append("--record-respiration")
+            else:
+                args.append("--simulate")
+            write_defaults(self.config, cfg)
+            self.mode.setCurrentIndex(0)
+            self.launch(args, experiment=True)
+        except (OSError, ValueError) as exc:
+            W.QMessageBox.warning(self, "无法启动实验", str(exc))
+
+    def diagnose(self, real):
+        try:
+            args = ["check", "--config", str(self.config), "--execute" if real else "--simulate"]
+            selected = self.channel.currentIndex()
+            if selected:
+                check_channel(selected)
+                args += ["--channel", str(selected)]
+            duration = number(self.duration.text(), "开启秒数", strictly_positive=True)
+            gap = number(self.gap.text(), "间隔秒数", minimum=.02)
+            args += ["--duration", str(duration), "--gap", str(gap), "--repeats", str(self.rounds.value())]
+            port = self.port.text().strip()
+            args.append("--port=" + port)
+            if real and not confirm(self, "真机逐路检查",
+                                    f"串口 {port or '自动查找'}。即将实际开关 {self.channel.currentText()}，每路 {duration:g} 秒，"
+                                    f"共 {self.rounds.value()} 轮。确认继续？"):
+                return
+            if real:
+                self.stop_folder = tempfile.TemporaryDirectory(prefix="odor_check_")
+                args += ["--stop-file", str(Path(self.stop_folder.name) / "stop")]
+                self.stop.setEnabled(True)
+                self.stop.show()
+            self.launch(args)
+        except (ValueError, OSError) as exc:
+            W.QMessageBox.warning(self, "检查设置", str(exc))
+
+    def stop_check(self):
+        if self.stop_folder:
+            try:
+                (Path(self.stop_folder.name) / "stop").touch()
+                self.stop.setEnabled(False)
+                self.status.setText("已请求停止，正在等待检查程序关阀并释放串口。")
+            except OSError as exc:
+                W.QMessageBox.warning(self, "无法发送停止请求", str(exc))
+
+    def monitor(self):
+        self.launch(["monitor", "--port=" + self.port.text().strip()])
+
+    def launch(self, args, experiment=False):
+        if self.process is not None:
+            return
+        self.log.clear()
+        self.log_toggle.setChecked(True)
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.process = process = C.QProcess(self)
+        process.setWorkingDirectory(str(ROOT))
+        process.setProcessChannelMode(C.QProcess.MergedChannels)
+        process.readyReadStandardOutput.connect(self.read_output)
+        process.finished.connect(self.finished)
+        process.errorOccurred.connect(self.process_error)
+        self.tabs.setEnabled(False)
+        self.sidebar.setEnabled(False)
+        self.running_batch = experiment
+        self.status.setText("任务运行中，请等待结束。")
+        if experiment:
+            self.hide()
+        process.start(sys.executable, ["-X", "utf8", "-u", "-B", str(ROOT / "run.py"), *args])
+
+    def read_output(self):
+        data = bytes(self.process.readAllStandardOutput())
+        if data:
+            self.log.moveCursor(G.QTextCursor.End)
+            self.log.insertPlainText(self.decoder.decode(data))
+            self.log.ensureCursorVisible()
+
+    def process_error(self, error):
+        if error == C.QProcess.FailedToStart:
+            self.log.appendPlainText(self.process.errorString())
+            self.finished(1)
+
+    def finished(self, code):
+        self.read_output()
+        self.stop.hide()
+        if self.stop_folder:
+            self.stop_folder.cleanup()
+            self.stop_folder = None
+        self.process.deleteLater()
+        self.process = None
+        self.tabs.setEnabled(True)
+        self.sidebar.setEnabled(True)
+        self.show()
+        log = self.log.toPlainText().strip()
+        warnings = [line for line in log.splitlines() if any(flag in line for flag in (
+            "实验已中止", "时序需复核", "最新恢复文件", "尚未更新", "呼吸采集警告", "退出呼吸采集失败",
+            "关阀失败", "关阀或串口释放失败", "阀门标记记录异常", "监看警告", "退出时保存失败"))]
+        if code:
+            self.status.setText("任务失败，请到“设备与呼吸”查看运行日志。")
+            message = "\n".join(warnings + [log[-1200:] or "进程异常结束，请运行环境检查。"])
+            W.QMessageBox.warning(self, "任务未完成", message)
+        else:
+            self.status.setText("任务已退出。运行日志在“设备与呼吸”页签。")
+            if "数据目录：" in log:
+                self.status.setText("数据目录：" + log.rsplit("数据目录：", 1)[1].splitlines()[0])
+            if warnings:
+                W.QMessageBox.warning(self, "请核对本次运行", "\n".join(warnings + [self.status.text()]))
+            if self.running_batch and "本批已完成并退出控制。" in log:
+                data_location = self.status.text()
+                self.advance_batch()
+                self.status.setText(data_location)
+        self.running_batch = False
+
+    def advance_batch(self):
+        # This only changes the form. Starting another process always takes a new click.
+        index = self.batch.currentIndex()
+        if not self.next_batch.isChecked() or index+1 >= self.batch.count():
+            self.subject.clear()
+            if self.next_batch.isChecked():
+                self.batch.setCurrentIndex(0)
+            return
+        following = self.batch.itemText(index+1)
+        prompt = (f"{self.batch.currentText()} 批已结束。是否为当前被试准备 {following} 批？\n\n"
+                  f"{connection_summary(self.editor.current, following)}\n\n"
+                  "确认阀门已关闭后再手动换盒。核对接管表并重新选择运行模式，点击开始才会继续。")
+        if confirm(self, "手动换盒", prompt):
+            self.batch.setCurrentIndex(index+1)
+        else:
+            self.subject.clear()
+
+    def closeEvent(self, event):
+        if self.process is not None:
+            W.QMessageBox.information(self, "任务进行中", "请先结束正在运行的任务，再退出控制台。")
+            event.ignore()
+        elif not self.editor.can_discard():
+            event.ignore()
+        else:
+            event.accept()
+
+
+def main():
+    W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling)
+    W.QApplication.setAttribute(C.Qt.AA_UseHighDpiPixmaps)
+    app = W.QApplication(sys.argv)
+    setup_theme(app)
+    try:
+        window = Workbench()
+        if "--demo" in sys.argv:
+            window.show_demo()
+    except (ValueError, KeyError, OSError) as exc:
+        W.QMessageBox.critical(None, "控制台启动失败", f"请运行环境检查，并核对 config 文件夹。\n{exc}")
+        return 1
+    window.show()
+    return app.exec_()

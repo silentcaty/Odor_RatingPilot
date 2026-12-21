@@ -1,0 +1,168 @@
+"""Exercise releases entirely offline. Never invoke gh or run the extracted program."""
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import importlib.util
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile, ZipInfo
+
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("lab_updater", ROOT / "windows/update.py")
+updater = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(updater)
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="气味 更新 ", dir=ROOT / "tests")
+        self.addCleanup(temp.cleanup)
+        self.parent = Path(temp.name)
+        self.current = self.parent / "当前实验"
+        self.target = self.parent / "Odor_RatingPilot_v5.10.0"
+        for name in ("config/config.json", "config/profiles/local.json", "data/session.json"):
+            path = self.current / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"local")
+        (self.current / "VERSION").write_bytes(b"5.9.0\r\n")
+        self.binary = self.parent / "gh.exe"
+        self.calls = []
+        self.release()
+        for mocker in (patch.object(updater, "ROOT", self.current),
+                       patch.object(updater.shutil, "which", return_value=str(self.binary)),
+                       patch.object(updater.subprocess, "run", side_effect=self.simulate)):
+            mocker.start()
+            self.addCleanup(mocker.stop)
+
+    def release(self, version=b"5.10.0\n", extra=None):
+        stream = BytesIO()
+        with ZipFile(stream, "w") as archive:
+            for name in ("run.py", "01_启动程序.cmd", "02_环境检查.cmd", "config/config.json"):
+                archive.writestr("Odor_RatingPilot/" + name, b"fresh")
+            if version is not None:
+                archive.writestr("Odor_RatingPilot/VERSION", version)
+            if extra is not None:
+                archive.writestr(extra, b"bad")
+        self.content = stream.getvalue()
+        self.asset = dict(name=self.target.name + ".zip", id=12, size=len(self.content),
+                          digest="sha256:" + hashlib.sha256(self.content).hexdigest())
+        self.meta = dict(tag_name="v5.10.0", prerelease=False, draft=False, assets=[self.asset])
+
+    def simulate(self, command, **kwargs):
+        self.assertEqual(command[0], str(self.binary))
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["env"]["GH_PROMPT_DISABLED"], "1")
+        self.calls.append(command[1:])
+        if command[1:] == ["auth", "status", "--hostname", "github.com"]:
+            return subprocess.CompletedProcess(command, 0)
+        api = ["api", "--hostname", "github.com"]
+        path = "repos/silentcaty/Odor_RatingPilot/releases/"
+        if command[1:] == api + [path + "latest"]:
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.meta).encode())
+        self.assertEqual(command[1:], api + ["-H", "Accept: application/octet-stream", path + "assets/12"])
+        kwargs["stdout"].write(self.content)
+        return subprocess.CompletedProcess(command, 0)
+
+    def invoke(self, *args, expected=1):
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(updater.main(list(args)), expected, output.getvalue())
+        self.assertFalse(list(self.parent.glob(".odor-update-*")))
+        self.assertEqual([p.read_bytes() for p in self.current.rglob("*.json")], [b"local"] * 3)
+        self.assertEqual((self.current / "VERSION").read_bytes(), b"5.9.0\r\n")
+        return output.getvalue()
+
+    def test_numeric_upgrade_to_new_sibling_preserves_local_data(self):
+        self.invoke(expected=0)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual((self.target / "config/config.json").read_bytes(), b"fresh")
+        self.assertFalse((self.target / "data").exists())
+        self.assertFalse((self.target / "config/profiles/local.json").exists())
+        self.assertEqual(set(self.parent.iterdir()), {self.current, self.target})
+
+    def test_abort_if_missing_cli_or_login(self):
+        with patch.object(updater.shutil, "which", return_value=None):
+            self.assertIn("GitHub CLI", self.invoke())
+        self.assertFalse(self.calls)
+        with patch.object(updater.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            self.assertIn("gh auth login", self.invoke())
+            self.assertEqual(run.call_count, 1)
+        self.assertFalse(self.target.exists())
+
+    def test_no_downgrade_or_overwrite(self):
+        for tag in ("v5.9.0", "v5.1.10"):
+            self.meta["tag_name"] = tag
+            self.asset["name"] = f"Odor_RatingPilot_{tag}.zip"
+            self.invoke(expected=0)
+        self.release()
+        self.target.mkdir()
+        self.invoke()
+        self.assertFalse(list(self.target.iterdir()))
+        saved = self.target / "existing"
+        saved.write_bytes(b"keep")
+        self.invoke()
+        self.assertEqual(saved.read_bytes(), b"keep")
+        self.assertEqual(len(self.calls), 8)
+
+    def test_bad_metadata_prevents_download(self):
+        for changes in ({"prerelease": True}, {"draft": True}, {"tag_name": "v1.2.3/.."},
+                        {"tag_name": "v5.11.0-rc1"}, {"assets": []}, {"assets": [self.asset] * 2}):
+            with patch.dict(self.meta, changes):
+                self.invoke()
+        for changes in ({"name": "../other.zip"}, {"digest": None}, {"id": "123/.."}, {"size": 0}):
+            with patch.dict(self.asset, changes):
+                self.invoke()
+        self.assertTrue(all(not cmd[-1].endswith("/assets/12") for cmd in self.calls))
+        self.assertFalse(self.target.exists())
+
+    def test_tampering_truncation_or_wrong_version_never_installs(self):
+        self.asset["digest"] = "sha256:" + "a" * 64
+        self.assertIn("SHA256", self.invoke())
+        self.content = self.content[:10]
+        self.assertIn("下载不完整", self.invoke())
+        for version in (b"5.9.1", None, b"v5.10.0"):
+            self.release(version)
+            self.assertIn("VERSION", self.invoke())
+        self.assertFalse(self.target.exists())
+
+    def test_interrupted_extraction_or_concurrent_update_leaves_no_partial_install(self):
+        with patch.object(updater.shutil, "copyfileobj", side_effect=OSError("模拟磁盘已满")):
+            self.invoke()
+        self.assertEqual(list(self.parent.iterdir()), [self.current])
+        verify = updater.verify
+
+        def concurrent_install(*args):
+            verify(*args)
+            self.target.mkdir()
+            (self.target / "other").write_bytes(b"keep")
+
+        with patch.object(updater, "verify", side_effect=concurrent_install):
+            self.invoke()
+        self.assertEqual((self.target / "other").read_bytes(), b"keep")
+        self.assertFalse((self.target / "run.py").exists())
+
+    def test_unsafe_windows_paths_and_links_never_extract(self):
+        link = ZipInfo("Odor_RatingPilot/link")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        for extra in ("../x", "/bad", "other/run.py", link,
+                      *("Odor_RatingPilot/" + suffix for suffix in
+                        ("../../x", r"..\x", "./x", "C:/x", "file:stream", "NUL.txt", "run.py.", "RUN.PY"))):
+            with self.subTest(name=getattr(extra, "filename", extra)):
+                self.release(extra=extra)
+                self.assertIn("不安全", self.invoke())
+                self.assertEqual(list(self.parent.iterdir()), [self.current])
+
+    def test_verify_only_uses_local_zip_and_supplied_checksum(self):
+        package = self.parent / self.asset["name"]
+        package.write_bytes(self.content)
+        args = ["--verify", str(package), "--sha256"]
+        self.invoke(*args, self.asset["digest"].split(":")[1], expected=0)
+        self.invoke(*args, "0" * 64)
+        self.assertFalse(self.calls)
+        self.assertEqual(set(self.parent.iterdir()), {self.current, package})
