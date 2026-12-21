@@ -27,6 +27,7 @@
 /tools/*
 !/tools/package_lab.py
 !/tools/publish.py
+!/tools/test_publish.py
 /windows/*
 !/windows/check.py
 !/windows/launch.cmd

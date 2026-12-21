@@ -1,7 +1,8 @@
-"""Publish one reviewed main commit to the private lab repository, or verify it offline."""
+"""Publish a reviewed main commit to the designated public repository, or verify it offline."""
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,9 +18,14 @@ import update
 
 OWNER = "silentcaty"
 REPO = f"{OWNER}/{PROJECT}"
+REPO_ID = 1505510814  # A deleted and re-created repository may have the same URL.
 URL = f"https://github.com/{REPO}.git"
 PROFILES = {"config/profiles/demo20.json", "config/profiles/original.json"}
-ENV = dict(update.github_env(), GIT_TERMINAL_PROMPT="0", GH_HOST="github.com")
+ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_HOST="github.com",
+           GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+proxy = update.https_proxy()
+if proxy:
+    ENV["HTTPS_PROXY"] = proxy
 
 
 def run(*args, cwd=ROOT, show=False, timeout=180):
@@ -57,6 +63,15 @@ def check_history(commit):
     require(result.returncode == 1, "历史提交包含被忽略的文件或无法核对，请先检查历史。")
 
 
+def check_repository(repo):
+    require(repo.get("id") == REPO_ID and repo.get("full_name") == REPO,
+            f"目标仓库名称或 ID 不符，仅允许发布到 {REPO}。")
+    require(repo.get("private") is False and repo.get("visibility") == "public",
+            "目标仓库不是公开仓库，已停止发布。")
+    require(repo.get("default_branch") == "main" and repo.get("permissions", {}).get("push") is True,
+            "请核对仓库默认分支和当前账号的写入权限。")
+
+
 def build_and_test(commit, folder, name):
     # No local profiles, experiments, settings or previous ZIPs are used as input.
     snapshot = folder / "source.zip"
@@ -66,6 +81,9 @@ def build_and_test(commit, folder, name):
         config = {n for n in archive.namelist() if n.startswith("config/") and not n.endswith("/")}
         require(config == PROFILES | {"config/defaults.json"}, "源码含额外的配置或材料表。")
         archive.extractall(source)
+    # Developer-only tests stay in Git alongside the publisher, outside the Windows package.
+    run(sys.executable, "-X", "utf8", "-B", "-m", "unittest", "discover", "-s", "tools",
+        cwd=source, show=True)
     package = build_package(source, folder / name, reproducible=True)
     digest = "sha256:" + sha256(package.read_bytes()).hexdigest()
     extracted = folder / "实验室 测试"
@@ -88,7 +106,7 @@ def build_and_test(commit, folder, name):
     return package, digest
 
 
-def publish(tag, commit, package, digest, notes, create_private):
+def publish(tag, commit, package, digest, notes):
     gh = shutil.which("gh") or ROOT / "archive/github-cli/bin/gh.exe"
     gh = Path(gh).resolve()
     require(gh.is_file() and gh.parent != ROOT, "请安装 GitHub CLI 并用仓库所有者账号执行 gh auth login。")
@@ -97,16 +115,7 @@ def publish(tag, commit, package, digest, notes, create_private):
         return json.loads(run(gh, "api", "--hostname", "github.com", endpoint))
 
     require(api("user")["login"] == OWNER, f"请用 {OWNER} 登录 GitHub CLI。")
-    if create_private:
-        probe = subprocess.run([gh, "api", f"repos/{REPO}"], cwd=ROOT, env=ENV, timeout=60,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if probe.returncode:
-            require(b"HTTP 404" in probe.stderr, "查询仓库状态失败，请先检查网络。")
-            run(gh, "repo", "create", REPO, "--private", "--description",
-                "气味评分实验 · Windows 双屏演示、嗅觉仪控制与呼吸监看", show=True)
-    repo = api(f"repos/{REPO}")
-    require(repo["full_name"] == REPO and repo["private"] is True and repo["visibility"] == "private",
-            "仓库名称或私有状态不符，已停止。")
+    check_repository(api(f"repos/{REPO}"))
     latest = api(f"repos/{REPO}/releases?per_page=100")
     existing = next((r for r in latest if r["tag_name"] == tag), None)
     for release in latest:
@@ -129,7 +138,7 @@ def publish(tag, commit, package, digest, notes, create_private):
     for ref, sha in (("heads/main", commit), (f"tags/{tag}", git("rev-parse", f"refs/tags/{tag}"))):
         require(api(f"repos/{REPO}/git/ref/{ref}")["object"]["sha"] == sha,
                 f"请核对远端 {ref} 的提交。")
-    print(f"私有仓库、主分支、标签和最新附件均已核验。\n{released['html_url']}")
+    print(f"公开仓库、主分支、标签和最新附件均已核验。\n{released['html_url']}")
 
 
 def check_release(release, tag, package, digest):
@@ -141,10 +150,8 @@ def check_release(release, tag, package, digest):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="验证并发布已提交的 main 版本。默认同步到私有仓库。")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--local-only", action="store_true", help="只运行测试、打包并创建本地标签")
-    mode.add_argument("--create-private", action="store_true", help="仅初次建仓使用")
+    parser = argparse.ArgumentParser(description=f"验证已提交的 main 版本并发布到公开仓库 {REPO}。")
+    parser.add_argument("--local-only", action="store_true", help="只运行测试、打包并创建本地标签")
     args = parser.parse_args()
     tag = "v" + read_version()
     commit = check_local(tag)
@@ -163,7 +170,7 @@ def main():
         if args.local_only:
             print(f"{tag} 已完成本地验证，未连接 GitHub。")
         else:
-            publish(tag, commit, package, digest, notes, args.create_private)
+            publish(tag, commit, package, digest, notes)
 
 
 if __name__ == "__main__":

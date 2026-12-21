@@ -2,7 +2,7 @@
 
 **日常双击 `01_启动程序.cmd`，首次使用请先运行 `02_环境检查.cmd`。** 默认演示，打开控制台不会连接仪器。另有[材料操作速查](docs/配制材料.md)与[维护和排查](docs/维护与排查.md)。
 
-**获取新版**　首次用获授权的账号打开[私有仓库最新发布](https://github.com/silentcaty/Odor_RatingPilot/releases/latest)，下载附件 `Odor_RatingPilot_vX.Y.Z.zip` 并解压。以后可双击 **`04_获取新版.cmd`** 自动下载、校验并解压到同级新目录。首次设置及材料迁移见[发布与更新](docs/发布与更新.md)。
+**获取新版**　首次使用或从 v5.0.1、v5.0.2 升级时，请在[最新正式版](https://github.com/silentcaty/Odor_RatingPilot/releases/latest)的 Assets 中下载 `Odor_RatingPilot_vX.Y.Z.zip`，完整解压。自 v5.0.3 起，实验结束后双击 **`04_获取新版.cmd`** 即可检查更新、下载、校验并解压到同级新目录。无需 GitHub 账号、Git 或 GitHub CLI。旧数据和自建材料保留在原目录。详见[发布与更新](docs/发布与更新.md)。
 
 ## 快速导航
 

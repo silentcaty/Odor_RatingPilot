@@ -1,15 +1,17 @@
-"""Exercise releases entirely offline. Never invoke gh or run the extracted program."""
+"""Exercise the anonymous updater using in-memory responses only."""
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
 from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import stat
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from urllib.request import Request
 from zipfile import ZipFile, ZipInfo
 
 
@@ -17,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("lab_updater", ROOT / "windows/update.py")
 updater = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updater)
+
+
+class Response(BytesIO):
+    status = 200
 
 
 class ReleaseTests(unittest.TestCase):
@@ -31,12 +37,15 @@ class ReleaseTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"local")
         (self.current / "VERSION").write_bytes(b"5.9.0\r\n")
-        self.binary = self.parent / "gh.exe"
         self.calls = []
         self.release()
+        builder = patch.object(updater, "build_opener")
+        self.open = builder.start().return_value.open
+        self.addCleanup(builder.stop)
+        self.open.side_effect = self.simulate
         for mocker in (patch.object(updater, "ROOT", self.current),
-                       patch.object(updater.shutil, "which", return_value=str(self.binary)),
-                       patch.object(updater.subprocess, "run", side_effect=self.simulate)):
+                       patch.object(updater.time, "sleep"),
+                       patch("subprocess.run", side_effect=AssertionError("Unexpected external command"))):
             mocker.start()
             self.addCleanup(mocker.stop)
 
@@ -50,24 +59,22 @@ class ReleaseTests(unittest.TestCase):
             if extra is not None:
                 archive.writestr(extra, b"bad")
         self.content = stream.getvalue()
-        self.asset = dict(name=self.target.name + ".zip", id=12, size=len(self.content),
+        name = self.target.name + ".zip"
+        self.asset = dict(name=name, id=12, size=len(self.content), state="uploaded",
+                          browser_download_url=f"{updater.RELEASES}/download/v5.10.0/{name}",
                           digest="sha256:" + hashlib.sha256(self.content).hexdigest())
         self.meta = dict(tag_name="v5.10.0", prerelease=False, draft=False, assets=[self.asset])
 
-    def simulate(self, command, **kwargs):
-        self.assertEqual(command[0], str(self.binary))
-        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["env"]["GH_PROMPT_DISABLED"], "1")
-        self.calls.append(command[1:])
-        if command[1:] == ["auth", "status", "--hostname", "github.com"]:
-            return subprocess.CompletedProcess(command, 0)
-        api = ["api", "--hostname", "github.com"]
-        path = "repos/silentcaty/Odor_RatingPilot/releases/"
-        if command[1:] == api + [path + "latest"]:
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.meta).encode())
-        self.assertEqual(command[1:], api + ["-H", "Accept: application/octet-stream", path + "assets/12"])
-        kwargs["stdout"].write(self.content)
-        return subprocess.CompletedProcess(command, 0)
+    def simulate(self, request, timeout):
+        self.assertGreater(timeout, 0)
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(set(k.lower() for k, _ in request.header_items()), {"accept", "user-agent"})
+        url = request.full_url
+        self.calls.append(url)
+        if url == "https://api.github.com/repos/silentcaty/Odor_RatingPilot/releases/latest":
+            return Response(json.dumps(self.meta).encode())
+        self.assertIn(url, (self.asset["browser_download_url"], updater.API + "/assets/12"))
+        return Response(self.content)
 
     def invoke(self, *args, expected=1):
         output = StringIO()
@@ -79,26 +86,82 @@ class ReleaseTests(unittest.TestCase):
         return output.getvalue()
 
     def test_numeric_upgrade_to_new_sibling_preserves_local_data(self):
-        self.invoke(expected=0)
-        self.assertEqual(len(self.calls), 3)
+        with patch.dict(os.environ, {"PATH": "", "GH_TOKEN": "unused", "GITHUB_TOKEN": "unused"}):
+            self.invoke(expected=0)
+        self.assertEqual(self.calls, [updater.LATEST, self.asset["browser_download_url"]])
         self.assertEqual((self.target / "config/config.json").read_bytes(), b"fresh")
         self.assertFalse((self.target / "data").exists())
         self.assertFalse((self.target / "config/profiles/local.json").exists())
         self.assertEqual(set(self.parent.iterdir()), {self.current, self.target})
 
-    def test_abort_if_missing_cli_or_login(self):
-        with patch.object(updater.shutil, "which", return_value=None):
-            self.assertIn("GitHub CLI", self.invoke())
-        self.assertFalse(self.calls)
-        with patch.object(updater.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
-            self.assertIn("gh auth login", self.invoke())
-            self.assertEqual(run.call_count, 1)
+    def test_offline_or_rate_limited_offers_public_release_page(self):
+        for status in (403, 404, 429):
+            self.open.reset_mock()
+            self.open.side_effect = HTTPError(updater.LATEST, status, "error", {}, BytesIO())
+            message = self.invoke()
+            self.assertIn(updater.RELEASES + "/latest", message)
+            self.assertNotIn("auth login", message)
+            self.assertEqual(self.open.call_count, 1)
+        self.open.side_effect = URLError("private network details")
+        message = self.invoke()
+        self.assertIn("网络", message)
+        self.assertNotIn("private network", message)
+        self.assertFalse(self.target.exists())
+
+    def test_retries_start_with_empty_file(self):
+        self.open.side_effect = [Response(json.dumps(self.meta).encode()), Response(b"partial"),
+                                 URLError("connection failed"), Response(self.content)]
+        self.invoke(expected=0)
+        self.assertEqual(self.open.call_count, 4)
+        self.assertEqual(self.open.call_args_list[2][0][0].full_url, updater.API + "/assets/12")
+        self.assertTrue((self.target / "run.py").exists())
+
+    def test_local_proxy_disconnect_retries_without_changing_system_settings(self):
+        local = "http://127.0.0.1:1234"
+        for proxy, explicit, direct in ((local, False, True), (local, True, False),
+                                        ("http://proxy.example:1234", False, False)):
+            env = {"HTTPS_PROXY": proxy} if explicit else {}
+            with self.subTest(proxy=proxy, explicit=explicit), patch.dict(os.environ, env, clear=True), \
+                    patch.object(updater, "https_proxy", return_value=proxy), \
+                    patch.object(updater, "ProxyHandler") as handler:
+                self.open.side_effect = [URLError("connection reset"), Response(b"{}")]
+                updater.fetch(updater.LATEST, BytesIO(), 100)
+                self.assertEqual(handler.call_args_list[0][0][0], {"https": proxy})
+                self.assertEqual(handler.call_args_list[1][0][0], {} if direct else {"https": proxy})
+                self.assertEqual(dict(os.environ), env)
+
+    def test_certificate_failure_never_retries_or_installs(self):
+        self.open.side_effect = URLError(updater.ssl.SSLCertVerificationError("invalid"))
+        self.assertIn("证书", self.invoke())
+        self.assertEqual(self.open.call_count, 1)
+        self.assertFalse(self.target.exists())
+
+    def test_trusted_redirects_are_https_and_strip_proxy_header(self):
+        redirect = updater.ReleaseRedirects().redirect_request
+        req = Request(self.asset["browser_download_url"], headers={"Proxy-Authorization": "private"})
+        good = "https://release-assets.githubusercontent.com/path?a=abc"
+        follow = redirect(req, None, 302, "Found", {}, good)
+        self.assertEqual(follow.full_url, good)
+        self.assertFalse(follow.has_header("Proxy-authorization"))
+        with self.assertRaises(ValueError):
+            redirect(Request(updater.LATEST), None, 302, "Found", {}, good)
+        for url in ("http://release-assets.githubusercontent.com/path", "https://other.example/asset",
+                    "https://objects.githubusercontent.com@other.example/", "file:///local"):
+            with self.assertRaises(ValueError):
+                redirect(req, None, 302, "Found", {}, url)
+
+    def test_response_limits_are_enforced_while_reading(self):
+        self.open.side_effect = [Response(b"x" * (2 * 1024 * 1024 + 1))]
+        self.assertIn("超过", self.invoke())
+        self.open.side_effect = [Response(json.dumps(self.meta).encode()), Response(self.content + b"x")]
+        self.assertIn("超过", self.invoke())
         self.assertFalse(self.target.exists())
 
     def test_no_downgrade_or_overwrite(self):
         for tag in ("v5.9.0", "v5.1.10"):
             self.meta["tag_name"] = tag
             self.asset["name"] = f"Odor_RatingPilot_{tag}.zip"
+            self.asset["browser_download_url"] = f"{updater.RELEASES}/download/{tag}/{self.asset['name']}"
             self.invoke(expected=0)
         self.release()
         self.target.mkdir()
@@ -108,17 +171,19 @@ class ReleaseTests(unittest.TestCase):
         saved.write_bytes(b"keep")
         self.invoke()
         self.assertEqual(saved.read_bytes(), b"keep")
-        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(self.calls, [updater.LATEST] * 4)
 
     def test_bad_metadata_prevents_download(self):
         for changes in ({"prerelease": True}, {"draft": True}, {"tag_name": "v1.2.3/.."},
                         {"tag_name": "v5.11.0-rc1"}, {"assets": []}, {"assets": [self.asset] * 2}):
             with patch.dict(self.meta, changes):
                 self.invoke()
-        for changes in ({"name": "../other.zip"}, {"digest": None}, {"id": "123/.."}, {"size": 0}):
+        for changes in ({"name": "../other.zip"}, {"digest": None}, {"state": "new"}, {"size": 0},
+                        {"id": "123/.."}, {"id": False},
+                        {"size": updater.LIMIT + 1}, {"browser_download_url": "https://other.example/file"}):
             with patch.dict(self.asset, changes):
                 self.invoke()
-        self.assertTrue(all(not cmd[-1].endswith("/assets/12") for cmd in self.calls))
+        self.assertTrue(all(url == updater.LATEST for url in self.calls))
         self.assertFalse(self.target.exists())
 
     def test_tampering_truncation_or_wrong_version_never_installs(self):
