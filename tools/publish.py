@@ -49,6 +49,8 @@ def check_local(tag):
     require(not git("ls-files", "-ci", "--exclude-standard"), "检测到本地专用文件已被跟踪，请检查。")
     require(git("remote", "get-url", "--push", "--all", "origin") == URL, "origin 推送地址不符。")
     commit = git("rev-parse", "HEAD")
+    require(git("log", "-1", "--format=%B", commit) == tag,
+            f"提交信息只能写 {tag}。请将具体更新写入 CHANGELOG.md 对应小节，供 GitHub Release 使用。")
     if git("tag", "--list", tag):
         require(git("rev-list", "-1", tag) == commit, "该版本已有不同提交。请递增 VERSION。")
     return commit

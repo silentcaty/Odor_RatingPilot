@@ -52,6 +52,24 @@ class PublishTests(unittest.TestCase):
                 patch.object(publish, "check_local", return_value=self.commit), redirect_stdout(StringIO()):
             publish.publish(self.tag, self.commit, self.package, self.digest, self.package.with_suffix(".md"))
 
+    def test_local_commit_message_must_be_only_the_current_tag(self):
+        answers = {
+            ("branch", "--show-current"): "main",
+            ("status", "--porcelain"): "",
+            ("ls-files", "-ci", "--exclude-standard"): "",
+            ("remote", "get-url", "--push", "--all", "origin"): publish.URL,
+            ("rev-parse", "HEAD"): self.commit,
+            ("tag", "--list", self.tag): "",
+        }
+        message = ("log", "-1", "--format=%B", self.commit)
+        with patch.object(publish, "git", side_effect=lambda *args: answers[args]):
+            answers[message] = self.tag
+            self.assertEqual(publish.check_local(self.tag), self.commit)
+            for text in ("1.2.3", "v1.2.4", "v1.2.3 修复", "v1.2.3\n\n更新说明"):
+                with self.subTest(text=text), self.assertRaisesRegex(ValueError, "提交信息"):
+                    answers[message] = text
+                    publish.check_local(self.tag)
+
     def test_only_pushes_main_and_exact_tag_and_creates_release(self):
         self.invoke()
         push, create = self.writes
