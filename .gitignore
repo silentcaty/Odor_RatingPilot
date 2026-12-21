@@ -35,6 +35,7 @@
 /docs/*
 !/docs/维护与排查.md
 !/docs/配制材料.md
+!/docs/监看与记录.md
 !/docs/发布与更新.md
 !/docs/batches.png
 !/docs/dashboard.png
