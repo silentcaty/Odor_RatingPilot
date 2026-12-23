@@ -750,6 +750,16 @@ def main(mode, argv=None):
             except Exception as exc:
                 session.info["shutdown_error"] = repr(exc)
                 print("退出关阀或串口释放失败：", exc)
+            # connect() may already have attempted cleanup. A second shutdown is a no-op.
+            if valve.startup_error:
+                session.info.update(startup_error=valve.startup_error, attempted_port=valve.port)
+            if valve.shutdown_error and "shutdown_error" not in session.info:
+                session.info["shutdown_error"] = valve.shutdown_error
+                if not valve.startup_error:
+                    print("退出关阀或串口释放失败：", valve.shutdown_error, file=sys.stderr, flush=True)
+            if valve.startup_recovered:
+                print(f"串口启动提醒：{valve.port} 首次全关写入超时，重试后写入成功。请核对仪器和气流。",
+                      file=sys.stderr, flush=True)
         if session.timeline is not None:
             status = "error" if "shutdown_error" in session.info else session.info["status"]
             warning = session.timeline.finish(status)

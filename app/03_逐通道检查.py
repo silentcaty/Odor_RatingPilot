@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""默认演练两个盒子的 12 个物理通道。--channel 指定单路，--execute 启用真实串口。"""
+"""默认演练两个盒子的 12 个物理通道。--channel 指定单路，--close-only 仅检查全关，--execute 启用真实串口。"""
 import argparse
 import csv
 from datetime import datetime
@@ -28,7 +28,9 @@ def main(argv=None):
     parser.set_defaults(execute=False)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--port", help="例如 COM5 或 /dev/cu.usbmodem...；留空按配置/VID:PID查找")
-    parser.add_argument("--channel", type=int, choices=CHANNELS, help="只测试一个物理通道（1–12）")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--channel", type=int, choices=CHANNELS, help="只测试一个物理通道（1–12）")
+    target.add_argument("--close-only", action="store_true", help="只执行启动全关，不打开任何通道。真机检查前请断开被试管路。")
     parser.add_argument("--duration", type=float, default=DEFAULT_OPEN_S, help="每路开启秒数，默认 2.0")
     parser.add_argument("--gap", type=float, default=DEFAULT_GAP_S, help="相邻测试间隔秒数，默认 2.0，最小 0.02")
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS, help="重复检查轮数，默认 1；可配合 --channel 检查某一路")
@@ -41,7 +43,11 @@ def main(argv=None):
         parser.error("gap 不能小于 0.020 秒。")
     if args.repeats < 1:
         parser.error("repeats 至少为 1。")
-    channels = CHANNELS if args.channel is None else [args.channel]
+    if args.close_only:
+        # connect() already performs the startup ALL_CLOSE, including its retry policy.
+        channels = ()
+    else:
+        channels = CHANNELS if args.channel is None else [args.channel]
     # Preflight the whole sequence before opening a port or sending ALL_CLOSE.
     for channel in channels:
         try:
@@ -105,8 +111,11 @@ def main(argv=None):
 
         print("Odor_RatingPilot 通道检查", flush=True)
         print("模式：真实发送" if args.execute else "模式：演练，不连接串口，不实际等待", flush=True)
-        print("顺序：" + ", ".join(f"CH{ch}" for ch in channels), flush=True)
-        print(f"每路开 {args.duration:g} 秒，关闭后间隔 {args.gap:g} 秒，共 {args.repeats} 轮。", flush=True)
+        if args.close_only:
+            print("只检查启动全关指令，不打开任何通道。", flush=True)
+        else:
+            print("顺序：" + ", ".join(f"CH{ch}" for ch in channels), flush=True)
+            print(f"每路开 {args.duration:g} 秒，关闭后间隔 {args.gap:g} 秒，共 {args.repeats} 轮。", flush=True)
         print(f"日志文件已建立：{log_path}", flush=True)
         primary_error = None
         try:
@@ -115,7 +124,8 @@ def main(argv=None):
             save_new_commands()
             if args.execute:
                 print(f'串口：{device.port}，115200 baud，8-N-1，无流控。', flush=True)
-            for repeat in range(1,args.repeats+1):
+            rounds = args.repeats if channels else 0
+            for repeat in range(1, rounds+1):
                 for index, channel in enumerate(channels):
                     check_stop()
                     print(f"第 {repeat} 轮，CH{channel}" + ("，请观察实际阀门/气流。" if args.execute else "，模拟开关。"), flush=True)
@@ -130,6 +140,7 @@ def main(argv=None):
                         hold(args.gap)
         except StopCheck:
             print("主试停止逐路检查，执行退出清理。", flush=True)
+            return
         except BaseException as exc:
             primary_error = exc
             raise
@@ -149,7 +160,16 @@ def main(argv=None):
                         raise
                     print(f"另有日志写入错误：{log_error}", file=sys.stderr, flush=True)
                 print(f"指令记录：{log_path}", flush=True)
-    print("检查结束。串口写入无法确认阀门已经动作。" if args.execute else "演练结束，未连接串口。", flush=True)
+    if not args.execute:
+        print("演练结束，未连接串口。", flush=True)
+    elif args.close_only:
+        if device.startup_recovered:
+            result = f"全关检查警告：{device.port} 首次写入超时，重试才写入。请先排查连接。"
+        else:
+            result = f"全关检查完成：{device.port} 主机已写入全关指令。"
+        print(result + "写入不代表阀门已关闭，请核实实际阀门和气流。", flush=True)
+    else:
+        print("检查结束。串口写入无法确认阀门已经动作。", flush=True)
 
 
 if __name__ == "__main__":

@@ -42,19 +42,23 @@ class ChannelCheckEntryTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in wire.write.call_args_list], [b"o", b"\x01", b"\x21"])
             wire.close.assert_called_once()
 
-    def run_entry(self, extra, simulate=False):
+    def run_entry(self, extra, simulate=False, writes=None):
         with tempfile.TemporaryDirectory() as folder:
             cfg = write_test_protocol(folder)
             log = Path(folder)/"commands.csv"
             wire = Mock()
             wire.write.return_value = 1
-            serial_module = None if simulate else types.SimpleNamespace(Serial=Mock(return_value=wire))
+            wire.write.side_effect = writes
+            serial_module = None if simulate else types.SimpleNamespace(
+                Serial=Mock(return_value=wire), SerialTimeoutException=TimeoutError)
+            self.output = io.StringIO()
             clock = [0.0]
             def wait(seconds):
                 clock[0] += seconds
             with patch.dict(sys.modules,{"serial":serial_module}), \
                     patch.object(channel_check.time,"perf_counter",side_effect=lambda:clock[0]), \
-                    patch.object(channel_check.time,"sleep",side_effect=wait), redirect_stdout(io.StringIO()):
+                    patch.object(channel_check.time,"sleep",side_effect=wait), \
+                    redirect_stdout(self.output), redirect_stderr(io.StringIO()):
                 channel_check.main(["--config",str(cfg),"--log",str(log),"--port","MOCK_PORT",*extra])
             with log.open(encoding="utf-8-sig") as f:
                 return list(csv.DictReader(f)), wire
@@ -88,8 +92,53 @@ class ChannelCheckEntryTests(unittest.TestCase):
         self.assertEqual([(r["event"], r["channel"]) for r in rows],
                          [("all_close", ""), ("open", "12"), ("close", "12")])
 
+    def test_close_only_defaults_to_simulation_and_never_opens_channels(self):
+        rows, wire = self.run_entry(["--close-only"], simulate=True)
+        self.assertEqual([(row["event"], row["status"]) for row in rows], [("all_close", "simulated")])
+        wire.write.assert_not_called()
+        self.assertIn("未连接串口", self.output.getvalue())
+        self.assertNotIn("全关检查完成", self.output.getvalue())
+
+    def test_close_only_uses_startup_write_once_even_with_repeats(self):
+        rows, wire = self.run_entry(["--execute", "--close-only", "--repeats", "3"])
+        self.assertEqual([row["command_hex"] for row in rows], ["0x6F"])
+        wire.write.assert_called_once_with(b"\x6f")
+        wire.close.assert_called_once()
+        self.assertIn("全关检查完成：MOCK_PORT", self.output.getvalue())
+        self.assertIn("写入不代表阀门已关闭", self.output.getvalue())
+
+    def test_close_only_warns_after_recovery(self):
+        rows, wire = self.run_entry(["--execute", "--close-only"], writes=[TimeoutError("Write timeout"), 1])
+        self.assertEqual([row["status"] for row in rows], ["failed", "written"])
+        self.assertEqual([call.args[0] for call in wire.write.call_args_list], [b"\x6f"] * 2)
+        wire.close.assert_called_once()
+        self.assertIn("全关检查警告：MOCK_PORT", self.output.getvalue())
+        self.assertNotIn("全关检查完成", self.output.getvalue())
+
+    def test_close_only_preserves_repeated_timeouts_and_releases_port(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = write_test_protocol(folder)
+            log = Path(folder) / "commands.csv"
+            wire = Mock()
+            wire.write.side_effect = [TimeoutError("first"), TimeoutError("second"), TimeoutError("shutdown")]
+            fake = types.SimpleNamespace(Serial=Mock(return_value=wire), SerialTimeoutException=TimeoutError)
+            output = io.StringIO()
+            with patch.dict(sys.modules, {"serial": fake}), patch.object(channel_check.time, "sleep"), \
+                    redirect_stdout(output), redirect_stderr(io.StringIO()), self.assertRaisesRegex(TimeoutError, "second"):
+                channel_check.main(["--config", str(cfg), "--log", str(log), "--port", "MOCK_PORT",
+                                    "--close-only", "--execute"])
+            wire.close.assert_called_once()
+            self.assertEqual([call.args[0] for call in wire.write.call_args_list], [b"\x6f"] * 3)
+            with log.open(encoding="utf-8-sig") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["status"] for row in rows], ["failed"] * 3)
+            self.assertEqual([row["error"] for row in rows], ["first", "second", "shutdown"])
+            self.assertNotIn("全关检查完成", output.getvalue())
+            self.assertNotIn("全关检查警告", output.getvalue())
+
     def test_unsupported_requests_stop_before_opening_port_or_creating_log(self):
         for flags in (["--execute", "--channel", "13"], ["--execute", "--channel", "20"],
+                      ["--execute", "--close-only", "--channel", "12"],
                       ["--channel", "13"], ["--channel", "0"], ["--channel", "20"], ["--exec"]):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as folder:
                 cfg = write_test_protocol(folder)

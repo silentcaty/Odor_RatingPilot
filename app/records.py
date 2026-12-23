@@ -100,6 +100,23 @@ def _snapshot(folder):
     return latest, note
 
 
+def _startup_notice(data):
+    if data.get("startup_error"):
+        return str(data["startup_error"])
+    if data.get("startup_recovered") is True:
+        return "启动时首次全关写入超时，重试后写入成功"
+    # Older versions logged the individual writes but could omit shutdown_error.
+    if data.get("status") == "error" and data.get("executed") is True and data.get("trials") == []:
+        commands = data.get("commands")
+        if commands == [] and "cannot configure port" in str(data.get("error", "")).lower():
+            return "串口配置失败，未发送阀门指令"
+        if isinstance(commands, list) and commands and all(
+                isinstance(c, dict) and c.get("event") == "all_close" and c.get("status") == "failed"
+                for c in commands):
+            return "全关指令均写入失败，未发送开阀指令"
+    return ""
+
+
 def read_record(folder):
     """One row per run, including failures with zero trials and old unversioned runs."""
     folder = Path(folder)
@@ -123,8 +140,8 @@ def read_record(folder):
                            ("bottle_id", "odor_id", "operator_label", "concentration", "unit"))
             if materials.setdefault(number, fields) != fields:
                 raise ValueError("同一通道的材料不一致")
-        if data.get("shutdown_error"):
-            notice = "退出设备时有警告，请核对" + (" · " + notice if notice else "")
+        exit_note = "退出设备时有警告，请核对" if data.get("shutdown_error") else ""
+        notice = " · ".join(filter(None, (_startup_notice(data), exit_note, notice)))
         assignment = data.get("material_assignment")
         original_batch = ""
         if (isinstance(assignment, dict) and assignment.get("source") == "operator"

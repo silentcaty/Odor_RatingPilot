@@ -7,6 +7,7 @@ from protocol import ALL_CLOSE, CLOSE_COMMANDS, OPEN_COMMANDS
 
 STARTUP_SETTLE_S = 0.5
 STARTUP_RETRY_S = 0.25
+STARTUP_FAILURE_PREFIX = "仪器启动失败："
 
 
 def check_channel(channel):
@@ -30,6 +31,7 @@ class ValveController:
         self._shutdown_done = False
         self._last_send_after = None
         self.shutdown_error = None
+        self.startup_error = None
         self.startup_all_close_attempts = 0
         self.startup_recovered = False
         # Optional in-memory handoff only. File work belongs to the receiver.
@@ -61,8 +63,10 @@ class ValveController:
         self.last_close = None
         self._last_send_after = None
         self.shutdown_error = None
+        self.startup_error = None
         self.startup_all_close_attempts = 0
         self.startup_recovered = False
+        first_event = len(self.events)
         try:
             if self.execute:
                 import serial
@@ -71,6 +75,8 @@ class ValveController:
                     candidates = [p.device for p in list_ports.comports()
                                   if p.vid == 0x1A86 and p.pid == 0x55D3]
                     if len(candidates) != 1:
+                        self.startup_error = (f"识别到 {len(candidates)} 个匹配的串口，请核对仪器串口。"
+                                              "本次未发送阀门指令。")
                         raise RuntimeError("未找到唯一的 VID:PID=1A86:55D3 嗅觉仪，请在参数设置中指定串口。")
                     self.port = candidates[0]
                 try:
@@ -79,9 +85,11 @@ class ValveController:
                                                 xonxoff=False, rtscts=False, dsrdtr=False)
                 except Exception as exc:
                     if "cannot configure port" in str(exc).lower():
+                        self.startup_error = f"Windows 无法配置 {self.port}，本次未发送阀门指令。"
                         hint = ("Windows 在设置串口参数时失败。请核对设备管理器中的 COM 口和设备状态，"
                                 "检查仪器供电、USB 连接及厂商串口驱动；这不等同于文件访问权限错误。")
                     else:
+                        self.startup_error = f"无法打开 {self.port}，请核对端口和占用情况。本次未发送阀门指令。"
                         hint = ("请核对 COM 口是否存在，并关闭占用该端口的串口助手或其他实验进程；"
                                 "同时检查仪器供电、USB 连接和串口驱动。")
                     raise ConnectionError(
@@ -110,13 +118,26 @@ class ValveController:
                 self.startup_recovered = True
                 print("初始化全关重试写入完成，继续启动。", flush=True)
             self.wait(0.1)
-        except BaseException:
+        except BaseException as exc:
+            # Capture the failed initialization before shutdown appends a separate
+            # recovery command. Never treat a recovery write as a successful start.
+            startup = self.events[-1] if self.execute and len(self.events) > first_event else None
             try:
                 self.shutdown()
             except BaseException as cleanup_error:
                 # Preserve the connection/initialization failure as the main error.
                 self.shutdown_error = repr(cleanup_error)
                 print(f"连接失败后另有清理错误：{cleanup_error}", file=sys.stderr, flush=True)
+            if startup and startup["status"] == "failed":
+                reason = "超时" if isinstance(exc, getattr(serial, "SerialTimeoutException", ())) else "失败"
+                self.startup_error = f"{self.port} 启动全关写入{reason}，未发送开阀指令。"
+                if self.events[-1] is not startup and self.events[-1]["status"] == "failed":
+                    self.startup_error += "退出时全关写入也失败。"
+                elif self.shutdown_error:
+                    self.startup_error += "退出清理也出现错误。"
+                self.startup_error += "无法确认阀门状态。"
+            if self.startup_error:
+                print(STARTUP_FAILURE_PREFIX + self.startup_error, file=sys.stderr, flush=True)
             raise
 
     def _send(self, event, channel=None, *, wait_for_gap=True):

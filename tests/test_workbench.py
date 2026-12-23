@@ -6,7 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
@@ -368,6 +368,55 @@ class WorkbenchTests(unittest.TestCase):
             win.diagnose(False)
             argv = launch.call_args.args[0]
             self.assertEqual(argv[argv.index("--channel")+1], "12")
+
+    def test_close_only_requires_confirmation_and_ignores_channel_selection(self):
+        win = self.window
+        win.channel.setCurrentIndex(1)
+        win.device_port.setText("MOCK_COM")
+        with patch("workbench.confirm", side_effect=[False, True]) as confirm, \
+                patch.object(win, "launch") as launch:
+            win.close_check.click()
+            launch.assert_not_called()
+            win.close_check.click()
+            self.assertIn("断开被试管路", confirm.call_args.args[2])
+            launch.assert_called_once_with(["check", "--config", str(self.config), "--port=MOCK_COM",
+                                            "--execute", "--close-only"])
+
+    def test_startup_failure_retains_second_batch_and_full_log_without_traceback_popup(self):
+        win = self.window
+        win.subject.setText("TEST")
+        win.batch.setCurrentText("II")
+        win.running_batch = True
+        win.process = Mock()
+        win.log.setPlainText("仪器启动失败：MOCK_COM 启动全关写入超时，无法确认阀门状态。\n"
+                             "退出时保存失败：模拟错误\nTraceback\n" + "x" * 1500)
+        with patch.object(win, "read_output"), patch.object(win, "advance_batch") as advance, \
+                patch.object(W.QMessageBox, "warning") as warning:
+            win.finished(1)
+            advance.assert_not_called()
+        _, title, message = warning.call_args.args
+        self.assertIn("II 批未开始评分", title)
+        self.assertIn("MOCK_COM", message)
+        self.assertIn("退出时保存失败", message)
+        self.assertNotIn("Traceback", message)
+        self.assertLess(len(message), 350)
+        self.assertIn("Traceback", win.log.toPlainText())
+        self.assertEqual((win.subject.text(), win.batch.currentText()), ("TEST", "II"))
+        self.assertIsNone(win.process)
+
+    def test_close_check_distinguishes_clean_and_recovered_writes(self):
+        win = self.window
+        with patch.object(win, "read_output"), patch.object(W.QMessageBox, "warning") as warning:
+            win.process = Mock()
+            win.log.setPlainText("全关检查完成：MOCK_COM 主机已写入全关指令。")
+            win.finished(0)
+            self.assertIn("全关检查完成", win.status.text())
+            warning.assert_not_called()
+            win.process = Mock()
+            win.log.setPlainText("全关检查警告：MOCK_COM 首次写入超时，重试才写入。")
+            win.finished(0)
+            self.assertIn("首次写入超时", warning.call_args.args[2])
+            self.assertNotIn("全关检查完成", win.status.text())
 
     def test_manual_changeover_never_starts_next_batch_or_reuses_confirmations(self):
         win = self.window

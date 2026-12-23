@@ -2,6 +2,7 @@
 import io
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import types
@@ -12,7 +13,9 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 from hardware import STARTUP_RETRY_S, STARTUP_SETTLE_S, ValveController
+import experiment
 from experiment import Session
+from test_protocol import FakeUI
 
 
 class FakeTimeout(IOError):
@@ -81,12 +84,61 @@ class StartupSerialTests(unittest.TestCase):
                 self.assertRaises(FakeTimeout) as caught:
             controller.connect()
         self.assertIs(caught.exception, second)
+        self.assertIn("无法确认阀门状态", controller.startup_error)
+        self.assertNotIn("退出时全关写入也失败", controller.startup_error)
+        self.assertIsNone(controller.shutdown_error)
         self.assertEqual(controller.startup_all_close_attempts, 2)
         self.assertFalse(controller.startup_recovered)
         self.assertEqual(self.sent(wire), [b"\x6f", b"\x6f", b"\x6f"])
         self.assertFalse(controller._connected)
         self.assertIsNone(controller.device)
         wire.close.assert_called_once()
+
+    def test_batch_ii_startup_failure_saves_original_and_separate_cleanup_result(self):
+        for configure in (True, False):
+            with self.subTest(configure=configure), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root/"profiles").mkdir()
+                shutil.copyfile(ROOT/"config/profiles/demo20.json", root/"profiles/demo20.json")
+                cfg = json.loads((ROOT/"config/defaults.json").read_text(encoding="utf-8-sig"))
+                cfg.update(active_profile="demo20", port="MOCK_PORT", fullscreen=True)
+                config = root/"config.json"
+                config.write_text(json.dumps(cfg), encoding="utf-8")
+                wire = Mock()
+                wire.write.side_effect = [FakeTimeout(msg) for msg in ("first", "second", "cleanup")]
+                serial = types.SimpleNamespace(Serial=Mock(return_value=wire), SerialTimeoutException=FakeTimeout)
+                if configure:
+                    serial.Serial.side_effect = OSError("Cannot configure port, WinError 31")
+                ui = FakeUI()
+                ui.refresh_hz, ui.close = 60, Mock()
+                err, out = io.StringIO(), io.StringIO()
+                with patch.dict(sys.modules, serial=serial, psychopy=types.SimpleNamespace(__version__="offline")), \
+                        patch.object(experiment, "PsychoPyUI", return_value=ui), \
+                        redirect_stdout(out), redirect_stderr(err), \
+                        self.assertRaises(ConnectionError if configure else FakeTimeout):
+                    experiment.main("dimensions", ["--config", str(config), "--batch", "II", "--execute",
+                                    "--confirm-mapping", "--confirm-delay", "--participant", "TEST",
+                                    "--output", str(root/"run")])
+                saved = json.loads((root/"run/session.json").read_text(encoding="utf-8"))
+                self.assertEqual((saved["status"], saved["batch"], saved["attempted_port"]),
+                                 ("error", "II", "MOCK_PORT"))
+                self.assertEqual((saved["trials"], saved["responses"]), ([], []))
+                self.assertIn("仪器启动失败：" + saved["startup_error"], err.getvalue())
+                self.assertNotIn("本批已完成", out.getvalue())
+                self.assertEqual(serial.Serial.call_count, 1)
+                ui.close.assert_called_once()
+                if configure:
+                    self.assertIn("本次未发送阀门指令", saved["startup_error"])
+                    self.assertNotIn("shutdown_error", saved)
+                    self.assertEqual(saved["commands"], [])
+                    wire.write.assert_not_called()
+                else:
+                    self.assertIn("退出时全关写入也失败", saved["startup_error"])
+                    self.assertIn("second", saved["error"])
+                    self.assertIn("cleanup", saved["shutdown_error"])
+                    self.assertEqual(self.sent(wire), [b"\x6f"] * 3)
+                    self.assertEqual([c["status"] for c in saved["commands"]], ["failed"] * 3)
+                    wire.close.assert_called_once()
 
     def test_non_timeout_error_has_no_initialization_retry(self):
         original = OSError("USB disconnected")

@@ -76,6 +76,29 @@ class RecordTests(unittest.TestCase):
         self.assertIn("退出设备", record.notice)
         self.assertIn("目录 original", record.notice)
 
+    def test_startup_notices_include_legacy_failures_without_rewriting_any_results(self):
+        failed = dict(event="all_close", status="failed")
+        for fields, expected in (
+                (dict(startup_error="启动失败", shutdown_error="cleanup"), "退出设备"),
+                (dict(commands=[], error="Cannot configure port"), "串口配置失败"),
+                (dict(commands=[failed]*3), "全关指令均写入失败"),
+                (dict(commands=[failed, dict(event="all_close", status="written")]), ""),
+                (dict(commands=[failed, dict(event="open", status="failed")]), "")):
+            self.save(self.run, status="error", executed=True, trials=[], **fields)
+            snapshot = self.run / "session.json"
+            original = snapshot.read_bytes()
+            record = read_record(self.run)
+            self.assertEqual(record.state, "出错")
+            if expected:
+                self.assertIn(expected, record.notice)
+            else:
+                self.assertFalse(record.notice)
+            self.assertEqual(snapshot.read_bytes(), original)
+        self.save(self.run, executed=True, status="completed", startup_recovered=True)
+        record = read_record(self.run)
+        self.assertEqual(record.state, "已完成")
+        self.assertIn("重试后写入成功", record.notice)
+
     def test_same_name_different_ids_and_separate_categories(self):
         self.save(self.run, config=dict(material_profile=dict(id="v1", name="复测")))
         self.save(self.run.parent / "run2", profile_id="v2", profile_name="复测")

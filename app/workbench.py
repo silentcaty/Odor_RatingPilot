@@ -10,7 +10,7 @@ from pathlib import Path
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
 from editor import Choice, MaterialEditor, button, confirm, row
-from hardware import check_channel
+from hardware import STARTUP_FAILURE_PREFIX, check_channel
 from profiles import CHANNELS, DEFAULT_CONFIG, ROOT, connection_summary, layout as box_layout, ROLES
 from protocol import load_protocol, number, trial_order, unmapped_channels
 from record_browser import RecordBrowser
@@ -426,11 +426,15 @@ class Workbench(W.QMainWindow):
         self.duration, self.gap = W.QLineEdit("2"), W.QLineEdit("2")
         self.rounds = counter(1)
         checks, fields = card()
-        first = row(field_row("仪器串口", self.device_port), field_row("检查通道", self.channel))
-        first.setStretch(0, 1)
-        first.setStretch(1, 1)
-        first.setSpacing(22)
-        fields.addLayout(first)
+        self.close_check = button("仅检查全关…", self.check_all_close)
+        connection = row(field_row("仪器串口", self.device_port), self.close_check)
+        connection.setStretch(0, 1)
+        fields.addLayout(connection)
+        tip = label("先断开被试管路。全关检查只发送全关指令，不打开任何通道。")
+        tip.setWordWrap(True)
+        fields.addWidget(tip)
+        fields.addWidget(separator())
+        fields.addLayout(field_row("检查通道", self.channel))
         second = row("每路打开（秒）", self.duration, "间隔（秒）", self.gap, "轮数", self.rounds)
         for col in (1, 3, 5):
             second.setStretch(col, 1)
@@ -441,7 +445,7 @@ class Workbench(W.QMainWindow):
                     button("真机检查…", lambda: self.diagnose(True), "warning"))
         final.setStretch(0,1)
         fields.addLayout(final)
-        group, self.check_toggle, _ = disclosure("逐路检查", checks, "设备维护")
+        group, self.check_toggle, _ = disclosure("逐路检查", checks, "串口与全关检查")
         layout.addWidget(group)
         layout.addWidget(separator())
         self.log = W.QPlainTextEdit()
@@ -658,6 +662,13 @@ class Workbench(W.QMainWindow):
         except (OSError, ValueError) as exc:
             W.QMessageBox.warning(self, "无法启动实验", str(exc))
 
+    def check_all_close(self):
+        port = self.device_port.text().strip()
+        if confirm(self, "真机全关检查",
+                   f"串口 {port or '自动查找'}。请先断开被试管路，确认仪器空闲。\n"
+                   "将实际发送全关指令，不会打开任何通道。写入结果不能证明阀门已关闭。"):
+            self.launch(["check", "--config", str(self.config), "--port=" + port, "--execute", "--close-only"])
+
     def diagnose(self, real):
         try:
             args = ["check", "--config", str(self.config), "--execute" if real else "--simulate"]
@@ -671,7 +682,7 @@ class Workbench(W.QMainWindow):
             port = self.port.text().strip()
             args.append("--port=" + port)
             if real and not confirm(self, "真机逐路检查",
-                                    f"串口 {port or '自动查找'}。即将实际开关 {self.channel.currentText()}，每路 {duration:g} 秒，"
+                                    f"请先断开被试管路。串口 {port or '自动查找'}。即将实际开关 {self.channel.currentText()}，每路 {duration:g} 秒，"
                                     f"共 {self.rounds.value()} 轮。确认继续？"):
                 return
             if real:
@@ -739,15 +750,32 @@ class Workbench(W.QMainWindow):
         self.sidebar.setEnabled(True)
         self.show()
         log = self.log.toPlainText().strip()
-        warnings = [line for line in log.splitlines() if any(flag in line for flag in (
+        lines = log.splitlines()
+        warnings = [line for line in lines if any(flag in line for flag in (
             "实验已中止", "时序需复核", "最新恢复文件", "尚未更新", "呼吸采集警告", "退出呼吸采集失败",
-            "关阀失败", "关阀或串口释放失败", "阀门标记记录异常", "监看警告", "退出时保存失败"))]
-        if code:
+            "关阀失败", "关阀或串口释放失败", "阀门标记记录异常", "监看警告", "退出时保存失败",
+            "串口启动提醒：", "全关检查警告："))]
+        failure = next((line[len(STARTUP_FAILURE_PREFIX):] for line in lines
+                        if line.startswith(STARTUP_FAILURE_PREFIX)), "")
+        if code or failure:
             self.status.setText("任务失败，请到“设备与呼吸”查看运行日志。")
-            message = "\n".join(warnings + [log[-1200:] or "进程异常结束，请运行环境检查。"])
-            W.QMessageBox.warning(self, "任务未完成", message)
+            if failure:
+                title = f"{self.batch.currentText()} 批未开始评分" if self.running_batch else "仪器未能启动"
+                message = [failure, "请暂停操作，断开被试管路，核实阀门和气流。"
+                           "检查仪器供电、USB 线和串口，排除故障后再继续。"]
+                if self.running_batch:
+                    message.append("已保留被试编号和批次。恢复后重新核对设置，只启动本批。")
+                message.extend(warnings)
+                message.append("详情见「设备与呼吸」中的「运行日志」。")
+                W.QMessageBox.warning(self, title, "\n\n".join(message))
+            else:
+                message = "\n".join(warnings + [log[-1200:] or "进程异常结束，请运行环境检查。"])
+                W.QMessageBox.warning(self, "任务未完成", message)
         else:
             self.status.setText("任务已退出。运行日志在“设备与呼吸”页签。")
+            result = next((line for line in lines if line.startswith("全关检查完成：")), "")
+            if result:
+                self.status.setText(result)
             if "数据目录：" in log:
                 self.status.setText("数据目录：" + log.rsplit("数据目录：", 1)[1].splitlines()[0])
             if warnings:
