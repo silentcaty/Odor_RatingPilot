@@ -19,4 +19,4 @@
 - `run.py` 是统一入口。`app/workbench.py` 管理主试控制台，`app/editor.py` 和 `app/profiles.py` 管理材料、瓶位和分批。每批连接两个六位盒，CH1–11 用于气味或空瓶，CH12 固定为清洁空气。装瓶顺序、批内呈现顺序和批次先后分别处理。
 - `app/protocol.py` 的 `trial_order` 同时用于主试预览和 `app/experiment.py` 的实际运行。随机种子来自去掉首尾空白的被试编号、任务、批次和固定的 seed_salt。默认每轮洗牌，本批有多种材料时避免相邻两轮首尾出现同一材料编号。当前无跨被试平衡。核对种子和计划顺序看每批 session.json 的 seed 与 trial_order，核对实际进度看 trials.csv。
 - 内置表与自建材料在 `config/profiles/`，本机参数在 `config/config.json`。实验结果在 `data/`，逐路检查和独立监视记录在 `设备检查记录/`。旧备份、分析与历史验证目录不参与运行。
-- 删除自建表只移入 `config/profiles/已删除/`，保留其 ID，迁移包忽略已删除版本。`app/records.py` 和 `app/record_browser.py` 按当次实验快照展示历史材料。不得从当前配置、同名材料或文件夹日期反推旧记录的版本和浓度，不移动既有数据目录。
+- 删除自建表只移入 `config/profiles/已删除/`，保留其 ID，迁移包忽略已删除版本。真实实验默认写入 `data/<材料版本ID>/<被试编号>/<运行>`，演示保留在同级的 `data/演示/`。`app/records.py` 和 `app/record_browser.py` 兼容旧目录，按实验快照展示历史材料。不得从当前配置、同名材料或文件夹日期反推旧记录的版本和浓度。仅按用户明确指定整理历史记录，事先备份，保留补录来源与原批次。

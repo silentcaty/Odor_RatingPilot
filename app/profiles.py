@@ -173,8 +173,12 @@ def _profile_folder(config_path, deleted):
     return folder / "已删除" if deleted else folder
 
 
+def valid_profile_id(profile_id):
+    return isinstance(profile_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", profile_id) is not None
+
+
 def profile_path(config_path, profile_id, *, deleted=False):
-    if not isinstance(profile_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", profile_id):
+    if not valid_profile_id(profile_id):
         raise ValueError("材料版本 ID 无效，请从版本列表选择。")
     return _profile_folder(config_path, deleted) / (profile_id + ".json")
 

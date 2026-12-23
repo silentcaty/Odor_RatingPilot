@@ -191,6 +191,27 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn("v3", index)
         self.assertNotIn("真实实验", index)
 
+    def test_version_folders_with_no_demo_or_old_category_are_selectable(self):
+        root = self.config.parent / "数据" / "data"
+        for key in ("original", "v123"):
+            run = root / key / "P01" / "run"
+            run.mkdir(parents=True)
+            data = dict(participant="P01", profile_id=key, profile_name="示例", batch="I",
+                        status="completed", material_assignment=dict(source="operator", original_batch="A"))
+            (run / "session.json").write_text(json.dumps(data), encoding="utf-8")
+        view = RecordBrowser(self.config.parent / "empty")
+        self.addCleanup(view.deleteLater)
+        with patch("record_browser.W.QFileDialog.getExistingDirectory", return_value=str(root)):
+            view.choose_root()
+        self.assertEqual(view.table.rowCount(), 2)
+        self.assertIn("原始批次为 A", view.hint.text())
+        with patch("record_browser.W.QFileDialog.getExistingDirectory", return_value=str(root / "original")):
+            view.choose_root()
+        self.assertEqual(view.root, root)
+        self.assertEqual(view.table.rowCount(), 1)
+        self.assertEqual(view.selected().version_id, "original")
+        self.assertFalse((root / "真实实验").exists())
+
     def test_practice_defaults_follow_batch_and_manual_choice_is_sent(self):
         win = self.window
         self.assertFalse(win.practice.isChecked())  # Saved starting batch II.

@@ -19,9 +19,27 @@ from settings import show_settings
 from scale_widgets import DiscreteScale
 from storage import atomic_write_text
 from telemetry import Timeline, start_observer
-from profiles import DEFAULT_CONFIG, ROOT, material_table, connection_summary
+from profiles import DEFAULT_CONFIG, ROOT, material_table, connection_summary, valid_profile_id
 from protocol import (IRRITATION_QUESTION, MEMORY_KINDS, MEMORY_QUESTIONS,
                       ODOR_QUESTIONS, load_protocol, provisional_group, trial_order, unmapped_channels)
+
+
+def session_directory(data, participant, mode, cfg, stamp, *, smoke_test=False):
+    """Group real runs by the immutable material ID, independent of its display name."""
+    if smoke_test:
+        group = "自动界面检查"
+    elif not cfg["execute_hardware"]:
+        group = "演示"
+    else:
+        # Legacy command-line CSV protocols do not have a material profile.
+        profile = cfg.get("material_profile")
+        group = profile["id"] if profile is not None else "unversioned"
+        if not valid_profile_id(group) or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", group, re.I):
+            raise ValueError("不能将材料版本 ID 用作数据文件夹名。")
+    safe_id = re.sub(r"[^\w.-]+", "_", participant).strip(".") or "participant"
+    if re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", safe_id, re.I):
+        safe_id = "_" + safe_id
+    return Path(data) / group / safe_id / f"{stamp}_{mode}_batch{cfg['batch']}"
 
 
 def write_csv(path, rows, *, allow_recovery=False):
@@ -522,12 +540,9 @@ def main(mode, argv=None):
     from psychopy import __version__ as psychopy_version
     participant = participant.strip()
     seed, order = trial_order(odors, participant, mode, cfg)
-    safe_id = re.sub(r"[^\w.-]+", "_", participant).strip(".") or "participant"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    category = "自动界面检查" if args.smoke_test else "真实实验" if cfg["execute_hardware"] else "演示"
-    if re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", safe_id, re.I):
-        safe_id = "_" + safe_id
-    output = args.output or ROOT / "data" / category / safe_id / f"{stamp}_{mode}_batch{cfg['batch']}"
+    output = args.output or session_directory(ROOT / "data", participant, mode, cfg, stamp,
+                                              smoke_test=args.smoke_test)
     enabled = practice_enabled(cfg, args.practice)
     practice = dict(enabled=enabled, status="pending" if enabled else "skipped", clean_air_channel=12)
     session = Session(output, dict(participant=participant, room=room, mode=mode,

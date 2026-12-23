@@ -6,7 +6,7 @@ from pathlib import Path
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
 from editor import Choice, button, row
-from records import scan, export_index
+from records import export_index, is_version_directory, real_directories, scan, scan_real
 from theme import label
 
 
@@ -106,22 +106,40 @@ class RecordBrowser(W.QDialog):
         self.reload()
 
     def choose_root(self):
-        selected = W.QFileDialog.getExistingDirectory(self, "选择旧版的 data 文件夹", str(self.root.parent))
+        selected = W.QFileDialog.getExistingDirectory(self, "选择 data 或材料版本文件夹", str(self.root.parent))
         if not selected:
             return
         root = Path(selected)
         category = root.name if root.name in ("真实实验", "演示") else None
-        if category:
-            root = root.parent
-        if not any((root / c).is_dir() for c in ("真实实验", "演示")):
-            W.QMessageBox.information(self, "请选择数据目录", "请选择包含「真实实验」或「演示」的 data 文件夹。")
+        chosen = None
+        try:
+            if category:
+                root = root.parent
+            elif is_version_directory(root):
+                chosen = root
+                root = root.parent
+            real = real_directories(root)
+        except OSError as exc:
+            W.QMessageBox.warning(self, "无法读取数据目录", str(exc))
+            return
+        if not real and not (root / "演示").is_dir():
+            W.QMessageBox.information(self, "请选择数据目录", "请选择含实验记录的 data 文件夹或材料版本文件夹。")
             return
         self.root = root
         self.search.clear()
         self.category.blockSignals(True)
-        self.category.setCurrentText(category or ("真实实验" if (root / "真实实验").is_dir() else "演示"))
+        self.category.setCurrentText(category or ("真实实验" if real else "演示"))
         self.category.blockSignals(False)
         self.reload()
+        if chosen:
+            # Use the saved ID even if a copied directory was renamed.
+            keys = {r.version_key for r in self.records if r.folder.parents[1] == chosen}
+            if len(keys) == 1:
+                key = keys.pop()
+                for i in range(1, self.versions.count()):
+                    if self.versions.itemData(i) == key:
+                        self.versions.setCurrentIndex(i)
+                        break
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -131,7 +149,7 @@ class RecordBrowser(W.QDialog):
     def reload(self):
         self.path.setText(str(self.root))
         try:
-            self.records = scan(self.root / self.category.currentText())
+            self.records = scan_real(self.root) if self.category.currentIndex() == 0 else scan(self.root / "演示")
         except OSError as exc:
             self.records = []
             W.QMessageBox.warning(self, "无法读取数据目录", str(exc))
@@ -198,6 +216,8 @@ class RecordBrowser(W.QDialog):
             hints.append(r.notice)
         if r.folder_id != r.participant:
             hints.append(f"文件夹为 {r.folder_id}，记录内编号为 {r.participant}")
+        if r.original_batch:
+            hints.append(f"材料版本由主试补录，原始批次为 {r.original_batch}")
         if not r.version_id:
             hints.append("缺少版本 ID，请按当时的材料清单核对" if r.materials else "无法确认材料版本")
         self.hint.setText("。".join(hints) or "版本和气味取自本次记录，修改材料表不会改变这里的内容。")
@@ -215,8 +235,10 @@ class RecordBrowser(W.QDialog):
         title.setText(f"{r.participant}   ·   {r.batch} 批   ·   {r.version}")
         layout.addWidget(title)
         note = _line("muted")
-        note.setText((f"版本 ID   {r.version_id}" if r.version_id else "本次未保存版本 ID")
-                     + "    ·    仅列记录中的气味，空缺信息用 — 表示。")
+        source = f"版本 ID   {r.version_id}" if r.version_id else "本次未保存版本 ID"
+        if r.original_batch:
+            source += f"    ·    主试补录，原批次 {r.original_batch}"
+        note.setText(source + "    ·    空缺信息用 — 表示。")
         layout.addWidget(note)
         table = _table(["通道", "瓶号", "材料编号", "材料名称", "浓度"], [80, 80, 114, 0, 135])
         _fill(table, [(ch, bottle, code, name, concentration + unit if concentration else "")

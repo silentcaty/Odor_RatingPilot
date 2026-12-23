@@ -33,6 +33,28 @@ class BatchWorkflowTests(unittest.TestCase):
                 with self.subTest(batch=batch):
                     self.check_batch(config, root/batch, batch, numbers)
 
+    def test_real_data_uses_material_id_not_name_task_or_program_version(self):
+        root = Path("data")
+        for key in ("original", "v20260102_123456_12345678", "demo20"):
+            cfg = dict(execute_hardware=True, batch="II",
+                       material_profile=dict(id=key, name="同名版本 / 复测"))
+            path = experiment.session_directory(root, "S01", "memory", cfg, "now")
+            self.assertEqual(path, root / key / "S01" / "now_memory_batchII")
+        cfg.pop("material_profile")
+        self.assertEqual(experiment.session_directory(root, "S01", "memory", cfg, "now"),
+                         root / "unversioned" / "S01" / "now_memory_batchII")
+        for key in ("..", "../test", "A/B", "aux"):
+            cfg["material_profile"] = {"id": key}
+            with self.assertRaises(ValueError):
+                experiment.session_directory(root, "S01", "memory", cfg, "now")
+
+    def test_simulation_and_smoke_test_do_not_enter_real_version_folders(self):
+        root = Path("data")
+        cfg = dict(execute_hardware=False, batch="I", material_profile={"id": "original"})
+        for test, expected in ((False, "演示"), (True, "自动界面检查")):
+            path = experiment.session_directory(root, "CON", "dimensions", cfg, "now", smoke_test=test)
+            self.assertEqual(path, root / expected / "_CON" / "now_dimensions_batchI")
+
     def check_batch(self, config, output, batch, numbers):
         wire = FakeDevice()
         wire.write = Mock(return_value=1)

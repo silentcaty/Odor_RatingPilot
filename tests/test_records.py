@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from records import LEGACY, export_index, read_record, scan
+from records import LEGACY, export_index, read_record, real_directories, scan, scan_real
 
 
 class RecordTests(unittest.TestCase):
@@ -23,6 +23,58 @@ class RecordTests(unittest.TestCase):
     def save(self, folder, filename="session.json", **fields):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / filename).write_text(json.dumps(fields, ensure_ascii=False), encoding="utf-8")
+
+    def test_real_history_includes_version_ids_and_legacy_sessions_only(self):
+        self.save(self.run, started_at="2026-01-02", profile_id="old")
+        for i, key in enumerate(("original", "demo20", "v20260203_120000_abcdef01", "Lab-2"), 3):
+            self.save(self.root / key / "P01" / "run", profile_id=key, executed=True,
+                      started_at=f"2026-01-{i:02d}", status="completed")
+        self.save(self.root / "unversioned" / "P01" / "run", started_at="2026-01-01")
+        for category in ("演示", "自动界面检查", "old.tmp"):
+            self.save(self.root / category / "P01" / "run", profile_id="original")
+        self.save(self.root / "original" / "P01" / "sim", executed=False)
+        self.save(self.root / "original" / "P01" / "auto", synthetic_responses=True)
+        (self.root / "other" / "a" / "b").mkdir(parents=True)
+        self.assertEqual({p.name for p in real_directories(self.root)},
+                         {"真实实验", "original", "demo20", "v20260203_120000_abcdef01", "Lab-2", "unversioned"})
+        records = scan_real(self.root)
+        self.assertEqual([r.version_id for r in records],
+                         ["Lab-2", "v20260203_120000_abcdef01", "demo20", "original", "old", ""])
+        self.assertEqual(records[-1].version, LEGACY)
+        self.assertFalse(any(r.notice for r in records))
+        self.assertEqual(len(scan(self.demo)), 1)
+        path = self.root / "清单.csv"
+        export_index(path, records + scan(self.demo))
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual([r["类别"] for r in csv.DictReader(stream)], ["真实实验"] * 6 + ["演示"])
+
+    def test_flat_history_recognizes_recovery_and_partial_csv_without_guessing_version(self):
+        parent = self.root / "sample" / "P01"
+        self.save(parent / "backup", "session.recovery_01.json", status="started")
+        (parent / "csv").mkdir()
+        (parent / "csv" / "trials.csv").write_text("channel,profile_id\n1,sample\n", encoding="utf-8")
+        rows = {r.folder.name: r for r in scan_real(self.root)}
+        self.assertEqual(rows["backup"].version, LEGACY)
+        self.assertEqual(rows["csv"].version_id, "sample")
+        self.assertFalse(scan_real(self.root / "sample"))
+        self.assertFalse(real_directories(self.root / "missing"))
+
+    def test_operator_assignment_displays_original_batch_without_overriding_status(self):
+        for source, batch in (("A", "I"), ("B", "II")):
+            self.save(self.root / "original" / "P01" / batch, profile_id="original",
+                      material_assignment={"source": "operator", "original_batch": source},
+                      batch=batch, status="completed")
+        rows = scan_real(self.root)
+        self.assertEqual({(r.batch, r.original_batch) for r in rows}, {("I", "A"), ("II", "B")})
+        self.assertTrue(all(r.state == "已完成" and not r.notice for r in rows))
+
+    def test_misfiled_snapshot_retains_version_and_exit_warning(self):
+        self.save(self.root / "original" / "P01" / "run", profile_id="rev2", shutdown_error="warning",
+                  material_assignment=dict(source="inferred", original_batch="B"))
+        record, = scan_real(self.root)
+        self.assertEqual((record.version_id, record.original_batch), ("rev2", ""))
+        self.assertIn("退出设备", record.notice)
+        self.assertIn("目录 original", record.notice)
 
     def test_same_name_different_ids_and_separate_categories(self):
         self.save(self.run, config=dict(material_profile=dict(id="v1", name="复测")))

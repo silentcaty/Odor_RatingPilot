@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from profiles import valid_profile_id
+
 
 STATES = {"completed": "已完成", "started": "未完成", "error": "出错", "aborted": "已中止"}
 TASKS = {"dimensions": "四维评分", "memory": "评分与记忆"}
@@ -24,6 +26,8 @@ class Record:
     name: str = ""
     materials: tuple = ()
     notice: str = ""
+    original_batch: str = ""
+    simulated: bool = False
 
     @property
     def version(self):
@@ -121,27 +125,68 @@ def read_record(folder):
                 raise ValueError("同一通道的材料不一致")
         if data.get("shutdown_error"):
             notice = "退出设备时有警告，请核对" + (" · " + notice if notice else "")
+        assignment = data.get("material_assignment")
+        original_batch = ""
+        if (isinstance(assignment, dict) and assignment.get("source") == "operator"
+                and assignment.get("original_batch") in ("A", "B")):
+            original_batch = assignment["original_batch"]
         return Record(folder, _one(data.get("participant")) or folder.parent.name,
                       _one(data.get("started_at")), batch, TASKS.get(data.get("mode"), ""),
                       STATES.get(data.get("status"), "待核对"), version_id, name,
-                      tuple((f"CH{n}", *materials[n]) for n in sorted(materials)), notice)
+                      tuple((f"CH{n}", *materials[n]) for n in sorted(materials)), notice,
+                      original_batch=original_batch,
+                      simulated=data.get("executed") is False or data.get("synthetic_responses") is True)
     except (OSError, ValueError, TypeError, AttributeError, csv.Error, OverflowError):
         return Record(folder, folder.parent.name, notice="记录缺失、损坏或字段冲突，请打开文件夹核对")
 
 
-def scan(directory):
-    """Read only data/<category>/<participant>/<run>, never the instrument logs."""
-    directory = Path(directory)
-    if not directory.exists():
-        return []
-    records = []
-    for subject in directory.iterdir():
-        if not subject.is_dir() or subject.is_symlink():
-            continue
-        for folder in subject.iterdir():
-            if folder.is_dir() and not folder.is_symlink():
-                records.append(read_record(folder))
+def _directories(parent):
+    if parent.is_dir():
+        for child in parent.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                yield child
+
+
+def _runs(directory):
+    for subject in _directories(directory):
+        for folder in _directories(subject):
+            if (any((folder / name).is_file() for name in ("session.json", "materials.csv", "trials.csv"))
+                    or any(folder.glob("session.recovery_*.json"))):
+                yield folder
+
+
+def is_version_directory(path):
+    return valid_profile_id(path.name) and not path.is_symlink() and any(_runs(path))
+
+
+def real_directories(root):
+    """Recognize a data root by its legacy category or actual version/participant/run layout."""
+    return [child for child in _directories(Path(root))
+            if child.name == "真实实验" or is_version_directory(child)]
+
+
+def _newest(records):
     return sorted(records, key=lambda r: r.started or r.folder.name, reverse=True)
+
+
+def scan(directory):
+    """Read one category or material version, with one folder per participant and run."""
+    return _newest(read_record(folder) for folder in _runs(Path(directory)))
+
+
+def scan_real(root):
+    """Merge version folders and legacy runs, never inferring a version from a folder."""
+    records = []
+    for directory in real_directories(root):
+        for folder in _runs(directory):
+            record = read_record(folder)
+            if record.simulated:
+                continue
+            if record.version_id and directory.name not in ("真实实验", record.version_id):
+                mismatch = f"目录 {directory.name} 与记录中的版本 ID 不一致"
+                record.notice = " · ".join(filter(None, (record.notice, mismatch)))
+            records.append(record)
+    return _newest(records)
 
 
 def export_index(path, records):
@@ -153,7 +198,8 @@ def export_index(path, records):
         for r in records:
             materials = " / ".join(f"{ch} {code} {label} {conc}{unit}".strip()
                                    for ch, _, code, label, conc, unit in r.materials)
-            values = (r.folder.parents[1].name, r.folder_id, r.participant, r.date, r.version,
+            category = "演示" if r.folder.parents[1].name == "演示" else "真实实验"
+            values = (category, r.folder_id, r.participant, r.date, r.version,
                       r.version_id, r.batch, r.task, r.state, r.notice, materials, str(r.folder))
             writer.writerow(["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) else v
                              for v in values])
