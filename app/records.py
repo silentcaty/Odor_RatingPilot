@@ -117,6 +117,18 @@ def _startup_notice(data):
     return ""
 
 
+def _partial_notice(data):
+    trials = data.get("trials")
+    reason = {"error": "中途出错", "aborted": "已中止", "started": "尚未完成"}.get(data.get("status"))
+    if not reason or not isinstance(trials, list) or not trials:
+        return ""
+    detail = f"{reason}，已保留 {len(trials)} 个试次"
+    if all(isinstance(t, dict) and t.get("status") for t in trials):
+        done = sum(t["status"] == "completed" for t in trials)
+        detail += f"，其中 {done} 个已完成"
+    return detail
+
+
 def read_record(folder):
     """One row per run, including failures with zero trials and old unversioned runs."""
     folder = Path(folder)
@@ -141,7 +153,7 @@ def read_record(folder):
             if materials.setdefault(number, fields) != fields:
                 raise ValueError("同一通道的材料不一致")
         exit_note = "退出设备时有警告，请核对" if data.get("shutdown_error") else ""
-        notice = " · ".join(filter(None, (_startup_notice(data), exit_note, notice)))
+        notice = " · ".join(filter(None, (_partial_notice(data), _startup_notice(data), exit_note, notice)))
         assignment = data.get("material_assignment")
         original_batch = ""
         if (isinstance(assignment, dict) and assignment.get("source") == "operator"

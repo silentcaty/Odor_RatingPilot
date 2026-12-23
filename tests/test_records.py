@@ -109,6 +109,18 @@ class RecordTests(unittest.TestCase):
         self.assertEqual({a.version_id, b.version_id}, {"v1", "v2"})
         self.assertEqual(len({a.version_key, b.version_key, demo.version_key}), 3)
 
+    def test_partial_sessions_keep_status_and_show_started_and_completed_counts(self):
+        for status, state, reason in [("error", "出错", "中途出错"), ("aborted", "已中止", "已中止"),
+                                      ("started", "未完成", "尚未完成")]:
+            with self.subTest(status=status):
+                self.save(self.run, status=status, executed=True,
+                          trials=[dict(channel=1, status="completed"), dict(channel=2, status="rating")])
+                record, = scan_real(self.root)
+                self.assertEqual(record.state, state)
+                self.assertIn(reason, record.notice)
+                self.assertIn("保留 2 个试次，其中 1 个已完成", record.notice)
+                self.assertEqual(len(record.materials), 2)
+
     def test_legacy_error_still_has_its_own_manifest_and_both_identifiers(self):
         self.save(self.run, participant="Lab 01", config=dict(batch="A"), status="error",
                   trials=[], odor_manifest=[dict(channel=10, odor_id="X10", operator_label="乙"),

@@ -15,7 +15,7 @@ REQUIRED = (
     "01_启动程序.cmd", "02_环境检查.cmd", "03_打包到实验室.cmd", "04_获取新版.cmd",
     "windows/launch.cmd", "windows/check.py", "windows/update.py",
     "app/workbench.py", "app/editor.py", "app/settings.py", "app/storage.py",
-    "app/records.py", "app/record_browser.py",
+    "app/records.py", "app/record_browser.py", "app/rating_analysis.py", "app/rating_stats.py",
     "app/experiment.py", "app/protocol.py", "app/profiles.py", "app/hardware.py",
     "app/odor_page.py", "app/presentation.py", "app/rating_state.py", "app/scale_widgets.py",
     "app/respiration.py", "app/respiration_probe.py", "app/respiration_viewer.py",

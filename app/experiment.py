@@ -12,7 +12,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from hardware import ValveController
+from hardware import STARTUP_FAILURE_PREFIX, ValveController
 from presentation import present_odor
 from odor_page import OdorRatingsPage
 from settings import show_settings
@@ -133,6 +133,40 @@ class Session:
                     print(f"保存提示：{name} 导出失败：{exc}。最新完整数据已保存至 "
                           f"{self.saved_paths['session.json']}。", flush=True)
                     self._storage_warned.add(name)
+
+    def archive_failed_startup(self):
+        """Move only this just-finalized, empty instrument failure. Never scan old runs."""
+        if (not self.info.get("startup_error") or self.info.get("status") != "error"
+                or self.info.get("executed") is not True or not self.info.get("ended_at")
+                or self.trials or self.responses or self.respiration is not None or self.export_errors):
+            return False
+        relative = self.folder.relative_to(ROOT / "data")
+        if len(relative.parts) != 3 or self.folder.resolve(strict=True) != self.folder:
+            return False
+        # Keep recovery files, separate streams and any unexpected content in place.
+        allowed = {"session.json", "materials.csv", "events.csv", "commands.csv", "live.json"}
+        if any(p.name not in allowed or p.is_symlink() or not p.is_file() for p in self.folder.iterdir()):
+            return False
+        data = json.loads((self.folder / "session.json").read_text(encoding="utf-8-sig"))
+        if (data.get("status") != "error" or data.get("executed") is not True
+                or data.get("startup_error") != self.info["startup_error"]
+                or data.get("ended_at") != self.info["ended_at"] or data.get("synthetic_responses")
+                or data.get("trials") != [] or data.get("responses") != [] or "respiration" in data
+                or data.get("practice", {}).get("status") not in (None, "pending", "skipped")
+                or not isinstance(data.get("commands"), list) or not isinstance(data.get("events"), list)
+                or any(c.get("event") != "all_close" and not (
+                    c.get("event") == "open" and c.get("channel") == 12 and c.get("status") == "failed")
+                       for c in data["commands"])
+                or any(e.get("trial") or e.get("phase") for e in data["events"])):
+            return False
+        target = ROOT / "设备检查记录" / "启动失败" / relative
+        if target.resolve() != target or target.exists() or target.is_symlink():
+            raise OSError("诊断目录已存在或指向其他位置")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # One same-volume rename. If Windows still has a file open the original stays intact.
+        self.folder = self.folder.rename(target)
+        self.saved_paths = {name: self.folder / saved.name for name, saved in self.saved_paths.items()}
+        return True
 
 
 class UserAbort(Exception):
@@ -563,14 +597,18 @@ def main(mode, argv=None):
         timeline.mark("status", "准备实验", status="running")
         if args.view:
             ui.prepare_previews()
-        if (args.view or args.signal) and not args.smoke_test:
-            observer = start_observer(session.folder, args.observer_screen, args.view, args.signal,
-                                      subject_screen=args.subject_screen)
         valve = ValveController(cfg["execute_hardware"], cfg["port"], ui.now,
                                 lambda seconds: ui.hold_until(ui.now()+seconds))
         valve.marker_sink = timeline.valve
         valve.connect()
-        valve.select_air(12)
+        try:
+            valve.select_air(12)
+        except Exception:
+            if valve.execute and valve.events and valve.events[-1]["status"] == "failed":
+                valve.startup_error = (f"{valve.port} 启动时 CH12 清洁空气指令写入失败。"
+                                       "未发送气味开阀指令，无法确认阀门状态。")
+                print(STARTUP_FAILURE_PREFIX + valve.startup_error, file=sys.stderr, flush=True)
+            raise
         if args.record_respiration:
             from respiration import RespirationRecorder
             session.respiration = RespirationRecorder(
@@ -592,6 +630,11 @@ def main(mode, argv=None):
             valve.marker_sink = both_markers
         session.info["resolved_port"] = valve.port
         session.save(valve)
+        # The reader holds events.csv open on Windows. Start it only after initialization,
+        # including clean air and optional capture. It reads the timeline from the start.
+        if (args.view or args.signal) and not args.smoke_test:
+            observer = start_observer(session.folder, args.observer_screen, args.view, args.signal,
+                                      subject_screen=args.subject_screen)
         ui.page([f"本批共有 {len(order)} 个正式气味试次。",
                  *(["正式开始前有一次练习，只送清洁空气，练习分数不计入结果。"] if enabled else []),
                  "白色十字出现时，请保持注视，自然呼吸。",
@@ -788,6 +831,7 @@ def main(mode, argv=None):
                 session.info["annotation_error"] = repr(exc)
                 print(f"呼吸采集警告：阶段对齐表导出失败 {exc}，请核对原始记录和 events.csv。",
                       file=sys.stderr, flush=True)
+        archived = False
         try:
             session.save(valve if valve is not None else ValveController())
         except Exception as save_error:
@@ -795,10 +839,19 @@ def main(mode, argv=None):
                   file=sys.stderr, flush=True)
             if primary_error is None:
                 raise
+        else:
+            if args.output is None and session.info.get("startup_error"):
+                try:
+                    archived = session.archive_failed_startup()
+                except Exception as exc:
+                    print(f"启动诊断转存失败，保留本次原目录。{exc}", file=sys.stderr, flush=True)
         finally:
             if session.info.get("valve_marker_errors"):
                 print("阀门标记记录异常，请核对呼吸数据与指令日志。", flush=True)
-            print(f"数据目录：{session.folder}", flush=True)
+            if archived:
+                print(f"未进入试次，启动诊断已转存到 {session.folder}", flush=True)
+            else:
+                print(f"数据目录：{session.folder}", flush=True)
             for name, saved in session.saved_paths.items():
                 if name not in session.export_errors and saved != session.folder/name:
                     print(f"{name} 最新恢复文件：{saved}", flush=True)

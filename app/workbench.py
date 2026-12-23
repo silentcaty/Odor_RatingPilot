@@ -246,10 +246,15 @@ class Workbench(W.QMainWindow):
         self.batch = Choice()
         self.batch.setMinimumWidth(92)
         self.batch.currentIndexChanged.connect(self.batch_changed)
+        self.batch_order = Choice()
+        self.batch_order.currentIndexChanged.connect(self.order_changed)
         self.practice = CheckBox("评分练习（仅清洁空气）")
-        self.practice.setToolTip("I 批默认练习，后续批次默认跳过。可单独调整当前批次。")
+        self.practice.setToolTip("所选顺序的首批默认练习，后续批次默认跳过。可单独调整当前批次。")
         self.next_batch = CheckBox("完成后提示换盒")
         self.next_batch.setChecked(True)
+        self.reverse_next = CheckBox("下一位反向，少换盒")
+        self.reverse_next.setToolTip("末批完成后反转顺序，下一位从当前这对味源盒开始。不会自动启动。")
+        self.next_batch.toggled.connect(self.reverse_next.setEnabled)
         self.task = choice("四维评分", "四维评分 + 记忆筛选")
         self.subject, self.room = W.QLineEdit(), choice("1", "2")
         self.subject.setPlaceholderText("填写被试编号")
@@ -261,8 +266,8 @@ class Workbench(W.QMainWindow):
         self.record = CheckBox("同步采集呼吸信号")
         self.port = W.QLineEdit(cfg["port"] or "")
         self.port.setPlaceholderText("留空自动查找，或填写 COM 口")
-        self.mapping = CheckBox("已核对本版本的瓶子、通道与空气管路")
-        self.calibration = CheckBox("已核对鼻端实测延迟与本次设置")
+        self.hardware_checked = CheckBox("已核对瓶位、通道、空气管路和鼻端实测延迟")
+        self.hardware_checked.setToolTip("也可以在开始真实实验时一次确认接管和延迟。")
 
         main, fields = card()
         fields.addLayout(row(label("本次任务", "section"), None,
@@ -276,22 +281,22 @@ class Workbench(W.QMainWindow):
         self.batch.setFixedWidth(108)
         batch_label = label("运行批次", "field")
         batch_label.setFixedWidth(58)
-        task = row(field_row("评分任务", self.task, 72), batch_label, self.batch)
-        task.setSpacing(16)
-        task.setStretch(0, 1)
-        fields.addLayout(task)
+        fields.addLayout(field_row("评分任务", self.task, 72))
+        batches = row(field_row("批次顺序", self.batch_order, 72), batch_label, self.batch)
+        batches.setSpacing(16)
+        batches.setStretch(0, 1)
+        fields.addLayout(batches)
+        fields.addWidget(self.run_summary)
         fields.addWidget(separator())
-        summary = row(self.run_summary, self.practice, self.next_batch)
-        summary.setSpacing(18)
-        summary.setStretch(0, 1)
-        fields.addLayout(summary)
+        options = row(self.practice, self.next_batch, self.reverse_next, None)
+        options.setSpacing(18)
+        fields.addLayout(options)
         layout.addWidget(main)
 
         self.real_box, real = card()
         real.addWidget(label("真机核对", "section"))
         real.addLayout(field_row("仪器串口", self.port, 72))
-        real.addWidget(self.mapping)
-        real.addWidget(self.calibration)
+        real.addWidget(self.hardware_checked)
         layout.addWidget(self.real_box)
 
         self.view = CheckBox("被试画面与按键")
@@ -344,7 +349,7 @@ class Workbench(W.QMainWindow):
             suffix.addStretch(1)
             suffix.addWidget(unit)
             grid.addLayout(field_row(titles[key], field, 103 if n % 2 == 0 else 136), n//2, n%2)
-            field.textChanged.connect(lambda: self.calibration.setChecked(False))
+            field.textChanged.connect(self.clear_hardware_check)
         self.repeats = counter(cfg["repeats"])
         self.random = CheckBox("每轮随机顺序")
         self.random.setChecked(cfg["randomize"])
@@ -379,7 +384,8 @@ class Workbench(W.QMainWindow):
         actions.setSpacing(13)
         frame.addLayout(actions)
         self.mode.currentIndexChanged.connect(self.mode_changed)
-        self.port.textChanged.connect(lambda: self.mapping.setChecked(False))
+        self.port.textChanged.connect(self.clear_hardware_check)
+        self.room.currentIndexChanged.connect(self.clear_hardware_check)
         self.mode_changed()
         return page
 
@@ -465,21 +471,52 @@ class Workbench(W.QMainWindow):
             W.QMessageBox.warning(self, "波形演示", "无法打开波形演示，请先执行环境检查。")
 
     def profile_changed(self):
+        reverse = self.batch_order.currentIndex() == 1
+        self.batch_order.blockSignals(True)
+        self.batch_order.clear()
         self.batch.blockSignals(True)
         self.batch.clear()
         if not self.editor.dirty:
             profile = self.editor.current
-            self.batch.addItems([pair["batch"] for pair in profile["batches"]])
+            names = [pair["batch"] for pair in profile["batches"]]
+            self.batch.addItems(names)
+            caption = names if len(names) <= 4 else [names[0], "…", names[-1]]
+            self.batch_order.addItem(" → ".join(caption))
+            if len(names) > 1:
+                self.batch_order.addItem(" → ".join(reversed(caption)))
+                self.batch_order.setCurrentIndex(int(reverse))
             cfg = json.loads(self.config.read_text(encoding="utf-8-sig"))
             self.batch.setCurrentText(cfg.get("batch", ""))
+        multiple = self.batch.count() > 1
+        self.batch_order.setEnabled(multiple)
+        self.next_batch.setVisible(multiple)
+        self.reverse_next.setVisible(multiple)
+        self.batch_order.blockSignals(False)
         self.batch.blockSignals(False)
         self.batch_changed()
 
+    def ordered_batches(self):
+        indices = range(self.batch.count())
+        return indices[::-1] if self.batch_order.currentIndex() == 1 else indices
+
+    def order_changed(self):
+        order = self.ordered_batches()
+        if not order:
+            return
+        # Reversing for the next participant keeps the same boxes and index.
+        if self.batch.currentIndex() == order[0]:
+            self.batch_changed()
+        else:
+            self.batch.setCurrentIndex(order[0])
+
     def batch_changed(self):
-        self.practice.setChecked(self.batch.currentText() == "I")
-        self.mode.setCurrentIndex(0)
-        self.mode_changed()
+        order = self.ordered_batches()
+        self.practice.setChecked(bool(order) and self.batch.currentIndex() == order[0])
+        self.clear_hardware_check()
         self.refresh()
+
+    def clear_hardware_check(self):
+        self.hardware_checked.setChecked(False)
 
     def show_connections(self):
         if self.editor.dirty:
@@ -516,7 +553,7 @@ class Workbench(W.QMainWindow):
         if real:
             # Opting into an illustrative trace must never opt into sensor recording.
             self.signal.setChecked(False)
-        for field in (self.record, self.mapping, self.calibration):
+        for field in (self.record, self.hardware_checked):
             field.setChecked(False)
             field.setEnabled(real)
         if real:
@@ -569,9 +606,10 @@ class Workbench(W.QMainWindow):
         values = {key: field.text() for key, field in self.numbers.items()}
         values.update(batch=self.batch.currentText(), fullscreen=self.fullscreen.isChecked(), port=self.port.text().strip() or None,
                       repeats=self.repeats.value(), randomize=self.random.isChecked(),
-                      mapping_confirmed=self.mapping.isChecked(), delay_calibrated=self.calibration.isChecked())
+                      mapping_confirmed=self.hardware_checked.isChecked(), delay_calibrated=self.hardware_checked.isChecked())
         cfg, odors = load_protocol(self.config, execute, values, profile_id=self.editor.current["id"])
         if cfg["material_profile"] != self.editor.current:
+            self.clear_hardware_check()
             raise ValueError("材料文件已在其他地方修改，请还原并重新核对。")
         return cfg, odors
 
@@ -618,9 +656,8 @@ class Workbench(W.QMainWindow):
         try:
             if not subject:
                 raise ValueError("请填写被试编号。")
-            if real and not self.calibration.isChecked():
-                raise ValueError("真实运行前，请核对本次全局和各通道的实测延迟。")
-            cfg, odors = self.settings(execute=real)
+            # Preview the proposed setup without granting permission to control the device.
+            cfg, odors = self.settings()
             args = [self.task_name(), "--config", str(self.config), "--profile", cfg["active_profile"], "--batch="+cfg["batch"],
                     "--participant=" + subject, "--room", self.room.currentText(),
                     "--practice" if self.practice.isChecked() else "--no-practice"]
@@ -643,21 +680,37 @@ class Workbench(W.QMainWindow):
                     args.append("--signal")
             if real:
                 practice = "先用清洁空气练习评分" if self.practice.isChecked() else "跳过评分练习"
+                overrides = [f'CH{o["channel"]} {o["effective_delay_ms"]:g} ms'
+                             for o in odors if o["delay_source"] == "channel_override"]
+                delay = f'提前开阀 {cfg["delay_ms"]:g} ms'
+                if overrides:
+                    delay += "，单独设置 " + "、".join(overrides)
                 message = (f'{self.task.currentText()}    {self.editor.current["name"]}  ·  {cfg["batch"]} 批\n'
                            f'{connection_summary(self.editor.current, cfg["batch"])}\n'
                            f'被试 {subject}，串口 {cfg["port"] or "自动查找"}，{practice}，共 {len(odors)*cfg["repeats"]} 个试次。\n'
+                           f'{delay}。\n'
                            f'呼吸采集{"开启" if self.record.isChecked() else "关闭"}，'
-                           f'被试画面监看{"开启" if self.view.isChecked() else "关闭"}。\n'
-                           "确认连接仪器并开始真实控制？")
+                           f'被试画面监看{"开启" if self.view.isChecked() else "关闭"}。\n\n'
+                           "请确认本批瓶位、通道与空气管路正确，鼻端实测延迟与设置一致。\n"
+                           "点击「确认」将连接仪器并开始真实实验。")
                 if not confirm(self, "真实实验", message):
                     return
+                # Confirming here covers both checks even if the box was left empty.
+                expected = dict(cfg, execute_hardware=True, mapping_confirmed=True, delay_calibrated=True)
+                self.hardware_checked.setChecked(True)
+                try:
+                    cfg, _ = self.settings(execute=True)
+                    if cfg != expected:
+                        raise ValueError("确认期间实验设置已改变，请重新核对。")
+                except (OSError, ValueError):
+                    self.clear_hardware_check()
+                    raise
                 args += ["--execute", "--confirm-mapping", "--confirm-delay"]
                 if self.record.isChecked():
                     args.append("--record-respiration")
             else:
                 args.append("--simulate")
             write_defaults(self.config, cfg)
-            self.mode.setCurrentIndex(0)
             self.launch(args, experiment=True)
         except (OSError, ValueError) as exc:
             W.QMessageBox.warning(self, "无法启动实验", str(exc))
@@ -788,18 +841,26 @@ class Workbench(W.QMainWindow):
 
     def advance_batch(self):
         # This only changes the form. Starting another process always takes a new click.
-        index = self.batch.currentIndex()
-        if not self.next_batch.isChecked() or index+1 >= self.batch.count():
+        order = self.ordered_batches()
+        current = self.batch.currentIndex()
+        self.clear_hardware_check()
+        if not self.next_batch.isChecked() or not order:
             self.subject.clear()
-            if self.next_batch.isChecked():
-                self.batch.setCurrentIndex(0)
             return
-        following = self.batch.itemText(index+1)
+        if current == order[-1]:
+            self.subject.clear()
+            if len(order) > 1 and self.reverse_next.isChecked():
+                self.batch_order.setCurrentIndex(1 - self.batch_order.currentIndex())
+            else:
+                self.order_changed()
+            return
+        next_index = order[order.index(current) + 1]
+        following = self.batch.itemText(next_index)
         prompt = (f"{self.batch.currentText()} 批已结束。是否为当前被试准备 {following} 批？\n\n"
                   f"{connection_summary(self.editor.current, following)}\n\n"
-                  "确认阀门已关闭后再手动换盒。核对接管表并重新选择运行模式，点击开始才会继续。")
+                  "确认阀门已关闭后再手动换盒。核对接管表与实测延迟，点击开始才会继续。")
         if confirm(self, "手动换盒", prompt):
-            self.batch.setCurrentIndex(index+1)
+            self.batch.setCurrentIndex(next_index)
         else:
             self.subject.clear()
 

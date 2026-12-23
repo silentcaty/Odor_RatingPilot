@@ -6,6 +6,7 @@ from pathlib import Path
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
 from editor import Choice, button, row
+from rating_analysis import RatingAnalysis
 from records import export_index, is_version_directory, real_directories, scan, scan_real
 from theme import label
 
@@ -62,9 +63,10 @@ class RecordBrowser(W.QDialog):
         layout = W.QVBoxLayout(self)
         layout.setContentsMargins(23, 19, 23, 18)
         layout.setSpacing(13)
+        self.analyze = button("评分分析", self.show_analysis, "primary")
         layout.addLayout(row(label("实验记录", "title"), None,
                              button("切换数据目录…", self.choose_root, "quiet"),
-                             button("打开数据目录", lambda: self.open_folder(self.root))))
+                             button("打开数据目录", lambda: self.open_folder(self.root)), self.analyze))
         self.path = _line("muted")
         layout.addWidget(self.path)
         self.category = Choice()
@@ -164,6 +166,9 @@ class RecordBrowser(W.QDialog):
             self.versions.addItem(title, key)
             self.version_titles[key] = title if counts[name] > 1 else name
         self.versions.blockSignals(False)
+        self.analyze.setEnabled(any(r.version_id for r in self.records))
+        self.analyze.setToolTip("按材料版本选择被试并比较四维评分" if self.analyze.isEnabled()
+                                else "需要有材料版本 ID 的评分记录")
         self.apply_filters()
 
     def apply_filters(self):
@@ -221,6 +226,13 @@ class RecordBrowser(W.QDialog):
         if not r.version_id:
             hints.append("缺少版本 ID，请按当时的材料清单核对" if r.materials else "无法确认材料版本")
         self.hint.setText("。".join(hints) or "版本和气味取自本次记录，修改材料表不会改变这里的内容。")
+
+    def show_analysis(self):
+        key = self.versions.currentData()
+        current = self.selected()
+        version = key[0] if key else (current.version_id if current else "")
+        # The record search chooses an initial version, never silently excludes subjects.
+        RatingAnalysis(self.records, version, self.category.currentIndex() == 1, self.root, self).exec_()
 
     def show_materials(self):
         r = self.selected()

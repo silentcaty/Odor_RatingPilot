@@ -96,14 +96,13 @@ class WorkbenchTests(unittest.TestCase):
             self.assertEqual([o["operator_label"] for o in odors],
                              [f"气味 {n}" for n in range(start, start+count)])
 
-    def test_launch_binds_profile_and_resets_real_state(self):
+    def test_launch_keeps_real_state_only_in_the_current_console(self):
         win = self.window
         win.subject.setText("T 01")
         win.task.setCurrentIndex(1)
         win.mode.setCurrentIndex(1)
         win.record.setChecked(True)
-        win.mapping.setChecked(True)
-        win.calibration.setChecked(True)
+        win.hardware_checked.setChecked(True)
         win.repeats.setValue(2)
         with patch("workbench.confirm", return_value=True), patch.object(win, "launch") as launch:
             win.run_task()
@@ -115,14 +114,72 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--profile")+1], "original")
         self.assertIn("--batch=II", argv)
         self.assertIn("--no-practice", argv)
-        self.assertEqual(win.mode.currentIndex(), 0)
-        self.assertFalse(win.record.isChecked())
-        self.assertFalse(win.calibration.isChecked())
+        self.assertEqual(win.mode.currentIndex(), 1)
+        self.assertTrue(win.record.isChecked())
+        self.assertTrue(win.hardware_checked.isChecked())
         cfg = json.loads(self.config.read_text(encoding="utf-8"))
         self.assertNotIn("participant", cfg)
         self.assertFalse(cfg["execute_hardware"])
         self.assertFalse(cfg["mapping_confirmed"])
+        self.assertFalse(cfg["delay_calibrated"])
         self.assertEqual(cfg["repeats"], 2)
+        reopened = Workbench(self.config)
+        self.addCleanup(reopened.deleteLater)
+        self.assertEqual(reopened.mode.currentIndex(), 0)
+        self.assertFalse(reopened.hardware_checked.isChecked() or reopened.record.isChecked())
+
+    def test_unchecked_setup_can_be_confirmed_with_start_or_cancelled_in_one_dialog(self):
+        win = self.window
+        win.mode.setCurrentIndex(1)
+        win.subject.setText("TEST")
+        initial = self.config.read_bytes()
+        with patch("workbench.confirm", side_effect=[False, True]) as confirm, \
+                patch.object(win, "launch") as launch, patch.object(W.QMessageBox, "warning") as warning:
+            win.start.click()
+            launch.assert_not_called()
+            self.assertFalse(win.hardware_checked.isChecked())
+            self.assertEqual(initial, self.config.read_bytes())
+            message = confirm.call_args.args[2]
+            for phrase in ("瓶位、通道", "空气管路", "鼻端实测延迟", "500 ms", "开始真实实验"):
+                self.assertIn(phrase, message)
+            win.start.click()
+            self.assertEqual(confirm.call_count, 2)
+            warning.assert_not_called()
+            self.assertTrue(win.hardware_checked.isChecked())
+            launch.assert_called_once()
+            self.assertTrue({"--confirm-mapping", "--confirm-delay", "--execute"}.issubset(launch.call_args.args[0]))
+
+    def test_check_applies_to_current_hardware_only(self):
+        win = self.window
+        win.mode.setCurrentIndex(1)
+        win.record.setChecked(True)
+        for change in (lambda: win.room.setCurrentIndex(1), lambda: win.device_port.setText("MOCK2"),
+                       lambda: win.numbers["delay_ms"].setText("450"), lambda: win.batch.setCurrentText("I"),
+                       lambda: self.editor.table.item(0, NAME).setText("新材料")):
+            win.hardware_checked.setChecked(True)
+            change()
+            self.assertFalse(win.hardware_checked.isChecked())
+            self.assertEqual(win.mode.currentIndex(), 1)
+            self.assertTrue(win.record.isChecked())
+
+    def test_confirmation_cannot_authorize_a_changed_port_or_invalid_fullscreen(self):
+        win = self.window
+        win.mode.setCurrentIndex(1)
+        win.subject.setText("TEST")
+        def switch_port(*args):
+            win.port.setText("ANOTHER_PORT")
+            return True
+        with patch.object(win, "launch") as launch, patch.object(W.QMessageBox, "warning") as warning:
+            with patch("workbench.confirm", side_effect=switch_port):
+                win.run_task()
+            self.assertIn("设置已改变", warning.call_args.args[2])
+            self.assertFalse(win.hardware_checked.isChecked())
+            win.fullscreen.setChecked(False)
+            with patch("workbench.confirm", return_value=True):
+                win.run_task()
+            self.assertIn("fullscreen", warning.call_args.args[2])
+            self.assertFalse(win.hardware_checked.isChecked())
+            launch.assert_not_called()
 
     def test_window_and_help_show_the_packaged_version(self):
         version = (ROOT / "VERSION").read_text(encoding="utf-8-sig").strip()
@@ -282,8 +339,7 @@ class WorkbenchTests(unittest.TestCase):
         win.signal.setChecked(True)
         self.assertTrue(win.record.isChecked())
         self.assertFalse(win.record.isEnabled())
-        win.mapping.setChecked(True)
-        win.calibration.setChecked(True)
+        win.hardware_checked.setChecked(True)
         with patch.object(W.QMessageBox, "warning") as warning, patch.object(win, "launch") as launch:
             win.run_task()
             launch.assert_not_called()
@@ -321,19 +377,20 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(win.tabs.currentIndex(), 0)
         win.close()
 
-    def test_disclosures_keep_hardware_confirmations_separate(self):
+    def test_disclosures_use_one_hardware_confirmation(self):
         win = self.window
         win.show()
         win.nav[1][0].click()
         self.assertFalse(win.numbers["delay_ms"].isVisible())
-        self.assertFalse(win.port.isVisible() or win.mapping.isVisible() or win.record.isVisible())
+        self.assertFalse(win.port.isVisible() or win.hardware_checked.isVisible() or win.record.isVisible())
         win.timing_toggle.click()
         win.screen_toggle.click()
         self.assertTrue(win.numbers["delay_ms"].isVisible() and win.subject_screen.isVisible())
         win.timing_toggle.click()
         win.mode.setCurrentIndex(1)
-        self.assertTrue(win.port.isVisible() and win.mapping.isVisible() and win.calibration.isVisible())
-        self.assertFalse(win.calibration.isChecked() or win.mapping.isChecked())
+        self.assertTrue(win.port.isVisible() and win.hardware_checked.isVisible())
+        self.assertEqual(win.real_box.findChildren(W.QCheckBox), [win.hardware_checked])
+        self.assertFalse(win.hardware_checked.isChecked())
         win.nav[2][0].click()
         self.assertFalse(win.device_port.isVisible() or win.log.isVisible())
         win.check_toggle.click()
@@ -386,6 +443,13 @@ class WorkbenchTests(unittest.TestCase):
         win = self.window
         win.subject.setText("TEST")
         win.batch.setCurrentText("II")
+        win.mode.setCurrentIndex(1)
+        win.record.setChecked(True)
+        win.task.setCurrentIndex(1)
+        win.practice.setChecked(True)
+        with patch.object(win, "launch") as launch, patch("workbench.confirm", return_value=True):
+            win.run_task()
+            first = launch.call_args.args[0]
         win.running_batch = True
         win.process = Mock()
         win.log.setPlainText("仪器启动失败：MOCK_COM 启动全关写入超时，无法确认阀门状态。\n"
@@ -402,6 +466,12 @@ class WorkbenchTests(unittest.TestCase):
         self.assertLess(len(message), 350)
         self.assertIn("Traceback", win.log.toPlainText())
         self.assertEqual((win.subject.text(), win.batch.currentText()), ("TEST", "II"))
+        self.assertEqual(win.mode.currentIndex(), 1)
+        self.assertTrue(win.record.isChecked() and win.hardware_checked.isChecked())
+        with patch.object(win, "launch") as retry, patch("workbench.confirm", return_value=True) as confirm:
+            win.run_task()
+            confirm.assert_called_once()
+            self.assertEqual(first, retry.call_args.args[0])
         self.assertIsNone(win.process)
 
     def test_close_check_distinguishes_clean_and_recovered_writes(self):
@@ -423,17 +493,15 @@ class WorkbenchTests(unittest.TestCase):
         win.subject.setText("S25")
         win.batch.setCurrentText("I")
         win.mode.setCurrentIndex(1)
-        win.mapping.setChecked(True)
-        win.calibration.setChecked(True)
+        win.hardware_checked.setChecked(True)
         with patch("workbench.confirm", return_value=True), patch.object(win, "launch") as launch:
             win.advance_batch()
             launch.assert_not_called()
         self.assertEqual(win.subject.text(), "S25")
         self.assertEqual(win.batch.currentText(), "II")
         self.assertFalse(win.practice.isChecked())
-        self.assertFalse(win.mapping.isChecked())
-        self.assertFalse(win.calibration.isChecked())
-        self.assertEqual(win.mode.currentIndex(), 0)
+        self.assertFalse(win.hardware_checked.isChecked())
+        self.assertEqual(win.mode.currentIndex(), 1)
         self.assertIn("C 盒", win.run_summary.text())
         self.assertIn("D 盒", win.run_summary.text())
         self.assertEqual(len(win.settings()[1]), 10)
@@ -441,3 +509,67 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(win.subject.text(), "")
         self.assertEqual(win.batch.currentText(), "I")
         self.assertTrue(win.practice.isChecked())
+
+    def test_reversed_order_and_optional_alternation_keep_settings_and_flip_practice(self):
+        win = self.window
+        win.mode.setCurrentIndex(1)
+        win.view.setChecked(True)
+        win.signal.setChecked(True)
+        win.subject.setText("P01")
+        win.hardware_checked.setChecked(True)
+        win.reverse_next.setChecked(True)
+        self.assertEqual(win.batch_order.itemText(1), "II → I")
+        win.batch_order.setCurrentIndex(1)
+        self.assertEqual(win.batch.currentText(), "II")
+        self.assertTrue(win.practice.isChecked())
+        self.assertFalse(win.hardware_checked.isChecked())
+        with patch("workbench.confirm", return_value=True) as confirm, patch.object(win, "launch") as launch:
+            win.advance_batch()
+            self.assertEqual((win.subject.text(), win.batch.currentText()), ("P01", "I"))
+            self.assertIn("准备 I 批", confirm.call_args.args[2])
+            self.assertFalse(win.practice.isChecked())
+            win.hardware_checked.setChecked(True)
+            win.advance_batch()
+            self.assertEqual((win.subject.text(), win.batch.currentText()), ("", "I"))
+            self.assertEqual(win.batch_order.currentText(), "I → II")
+            self.assertTrue(win.practice.isChecked())
+            self.assertFalse(win.hardware_checked.isChecked())
+            win.subject.setText("P02")
+            win.advance_batch()
+            self.assertEqual((win.subject.text(), win.batch.currentText()), ("P02", "II"))
+            win.advance_batch()
+            self.assertEqual((win.subject.text(), win.batch.currentText()), ("", "II"))
+            self.assertEqual(win.batch_order.currentText(), "II → I")
+            self.assertTrue(win.practice.isChecked())
+            self.assertEqual(confirm.call_count, 2)
+            launch.assert_not_called()
+        self.assertEqual(win.mode.currentIndex(), 1)
+        self.assertTrue(win.record.isChecked() and win.signal.isChecked() and win.view.isChecked())
+
+    def test_three_batches_reverse_in_sequence_and_allow_manual_selection(self):
+        win = self.window
+        with patch("editor.NewLayout") as prompt:
+            prompt.return_value.count.value.return_value = 23
+            self.editor.new()
+        for row in range(23):
+            self.editor.table.item(row, NAME).setText(f"材料 {row+1}")
+        self.editor.save()
+        win.subject.setText("TEST")
+        win.batch_order.setCurrentIndex(1)
+        self.assertEqual(win.batch_order.currentText(), "III → II → I")
+        self.assertEqual(win.batch.currentText(), "III")
+        self.assertTrue(win.practice.isChecked())
+        win.practice.setChecked(False)
+        with patch.object(win, "launch") as launch:
+            win.run_task()
+            self.assertTrue({"--batch=III", "--no-practice"}.issubset(launch.call_args.args[0]))
+        with patch("workbench.confirm", return_value=True):
+            win.advance_batch()
+            self.assertEqual(win.batch.currentText(), "II")
+            win.advance_batch()
+            self.assertEqual(win.batch.currentText(), "I")
+            self.assertFalse(win.practice.isChecked())
+            win.advance_batch()
+            self.assertEqual(win.batch.currentText(), "III")
+        win.batch.setCurrentText("II")
+        self.assertEqual(win.settings()[0]["batch"], "II")
