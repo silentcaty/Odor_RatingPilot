@@ -10,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from profiles import from_materials, layout, materials, save_profile
 try:
-    from editor import C, G, W, MaterialEditor, NAME, CONCENTRATION
+    from editor import C, G, W, MaterialEditor, ProfileManager, NAME, CONCENTRATION
 except ImportError as exc:
     if not str(exc.name).startswith("PyQt5"):
         raise
@@ -110,6 +110,69 @@ class EditorTests(unittest.TestCase):
         e.advanced.setChecked(True)
         self.assertFalse(e.table.isColumnHidden(6))
         self.assertEqual(e.table.item(0, 9).text(), "450")
+
+    def test_manager_protects_drafts_and_builtins_and_confirms_deletion(self):
+        e = self.editor
+        e.table.item(0, NAME).setText("还没保存")
+        self.assertFalse(e.manage_action.isEnabled())
+        with patch("editor.ProfileManager") as manager:
+            e.manage_versions()
+            manager.assert_not_called()
+        self.assertEqual(e.records()[0]["operator_label"], "还没保存")
+        original = dict(self.version, id="original", name="内置")
+        (self.config.parent / "profiles/original.json").write_text(json.dumps(original), encoding="utf-8")
+        e.reload()
+        self.assertTrue(e.manage_action.isEnabled())
+        manager = ProfileManager(e)
+        manager.table.selectRow(e.versions.findData("original"))
+        self.assertFalse(manager.remove.isEnabled())
+        manager.table.selectRow(e.versions.findData(self.version["id"]))
+        with patch("editor.confirm", return_value=False) as decline:
+            manager.remove.click()
+        self.assertIn(self.version["id"], decline.call_args.args[2])
+        self.assertEqual(e.current, self.version)
+        with patch("editor.confirm", return_value=True):
+            manager.remove.click()
+        self.assertEqual(e.current, original)
+        self.assertEqual(e.versions.count(), 1)
+        manager.deleted.click()
+        manager.table.selectRow(0)
+        self.assertEqual(manager.selected, self.version)
+        manager.restore.click()
+        self.assertEqual(e.current, original)
+        self.assertEqual(manager.selected, self.version)
+        manager.use.click()
+        self.assertEqual(e.current, self.version)
+        self.warning.assert_not_called()
+
+    def test_delete_other_profile_preserves_temporary_selection_and_saved_settings(self):
+        e = self.editor
+        another = save_profile(self.config, dict(self.version, name="其他"))
+        demo = dict(self.version, id="demo20", name="临时演示")
+        (self.config.parent / "profiles/demo20.json").write_text(json.dumps(demo), encoding="utf-8")
+        before = self.config.read_bytes()
+        e.reload()
+        e.versions.setCurrentIndex(e.versions.findData("demo20"))
+        e.show_version(demo)
+        e.pages.setCurrentIndex(1)
+        manager = ProfileManager(e)
+        manager.table.selectRow(e.versions.findData(another["id"]))
+        with patch("editor.confirm", return_value=True):
+            manager.remove.click()
+        self.assertEqual(e.current, demo)
+        self.assertEqual(e.versions.currentData(), "demo20")
+        self.assertEqual(e.pages.currentIndex(), 1)
+        self.assertNotIn(another["id"], e.profiles)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.warning.assert_not_called()
+
+    def test_manager_refuses_unreadable_settings_and_preserves_current_sheet(self):
+        self.config.write_text("{}", encoding="utf-8")
+        with patch("editor.ProfileManager") as manager:
+            self.editor.manage_versions()
+            manager.assert_not_called()
+        self.warning.assert_called_once()
+        self.assertEqual(self.editor.current, self.version)
 
     def test_resize_preserves_edits_and_declined_shrink(self):
         e = self.editor

@@ -13,6 +13,7 @@ from editor import Choice, MaterialEditor, button, confirm, row
 from hardware import check_channel
 from profiles import CHANNELS, DEFAULT_CONFIG, ROOT, connection_summary, layout as box_layout, ROLES
 from protocol import load_protocol, number, trial_order, unmapped_channels
+from record_browser import RecordBrowser
 from settings import NUMERIC_FIELDS, write_defaults
 from theme import STYLE, CheckBox, CountBox, icon, label, separator, setup_theme
 
@@ -213,8 +214,14 @@ class Workbench(W.QMainWindow):
 
     def open_data(self):
         folder = ROOT / "data"
-        folder.mkdir(exist_ok=True)
-        G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(folder)))
+        try:
+            folder.mkdir(exist_ok=True)
+        except OSError as exc:
+            W.QMessageBox.warning(self, "无法打开数据目录", str(exc))
+            return
+        dialog = RecordBrowser(folder, self)
+        dialog.exec_()
+        dialog.deleteLater()
 
     def make_run_page(self):
         cfg = json.loads(self.config.read_text(encoding="utf-8-sig"))

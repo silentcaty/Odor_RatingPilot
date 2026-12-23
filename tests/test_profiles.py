@@ -14,7 +14,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import experiment
 from profiles import (FIELDS, activate_profile, blank_profile, from_materials, layout, list_profiles,
-                      load_profile, material_table, materials, save_profile, validate_profile)
+                      load_profile, material_table, materials, move_profile, profile_path, save_profile,
+                      validate_profile)
 from protocol import CLOSE_COMMANDS, load_protocol
 from protocol_fixtures import write_test_protocol
 from rating_state import RatingsState
@@ -233,6 +234,55 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             activate_profile(self.config, "../config")
         self.assertEqual(self.config.read_bytes(), before)
+
+    def test_delete_current_resets_to_builtin_and_restores_exact_file_without_activation(self):
+        saved = save_profile(self.config, self.version)
+        activate_profile(self.config, saved["id"])
+        cfg = json.loads(self.config.read_bytes())
+        cfg.update(batch="II", execute_hardware=True, mapping_confirmed=True, delay_calibrated=True)
+        self.config.write_text(json.dumps(cfg), encoding="utf-8")
+        source = profile_path(self.config, saved["id"])
+        content = source.read_bytes()
+        move_profile(self.config, saved)
+        self.assertFalse(source.exists())
+        self.assertEqual(list_profiles(self.config), ([self.version], []))
+        self.assertEqual(list_profiles(self.config, deleted=True), ([saved], []))
+        cfg = json.loads(self.config.read_bytes())
+        self.assertEqual((cfg["active_profile"], cfg["batch"]), ("original", "I"))
+        for field in ("execute_hardware", "mapping_confirmed", "delay_calibrated"):
+            self.assertFalse(cfg[field])
+        move_profile(self.config, saved, restore=True)
+        self.assertEqual(source.read_bytes(), content)
+        self.assertEqual(list_profiles(self.config, deleted=True), ([], []))
+        self.assertEqual(json.loads(self.config.read_bytes()), cfg)
+
+    def test_move_blocks_builtin_modified_invalid_and_conflicting_versions(self):
+        for key in ("original", "DEMO20", "Original", "../original"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                move_profile(self.config, dict(self.version, id=key))
+        saved = save_profile(self.config, self.version)
+        source = profile_path(self.config, saved["id"])
+        before = self.config.read_bytes()
+        with self.assertRaisesRegex(ValueError, "修改"):
+            move_profile(self.config, dict(saved, name="已改名"))
+        content = source.read_bytes()
+        move_profile(self.config, saved)
+        source.write_bytes(b"another file")
+        with self.assertRaisesRegex(ValueError, "未覆盖"):
+            move_profile(self.config, saved, restore=True)
+        self.assertEqual(source.read_bytes(), b"another file")
+        self.assertEqual(profile_path(self.config, saved["id"], deleted=True).read_bytes(), content)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_config_write_failure_rolls_back_move(self):
+        saved = save_profile(self.config, self.version)
+        activate_profile(self.config, saved["id"])
+        before = self.config.read_bytes()
+        with patch("profiles.atomic_write_text", side_effect=PermissionError), self.assertRaises(PermissionError):
+            move_profile(self.config, saved)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(load_profile(self.config, saved["id"]), saved)
+        self.assertEqual(list_profiles(self.config, deleted=True), ([], []))
 
     def test_real_run_requires_fresh_confirmations_and_respects_timing(self):
         with self.assertRaisesRegex(ValueError, "mapping_confirmed"):

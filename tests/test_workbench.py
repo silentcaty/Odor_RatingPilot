@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 try:
     from editor import NAME, CONCENTRATION
+    from record_browser import RecordBrowser
     from workbench import C, W, Workbench
 except ImportError as exc:
     if not str(exc.name).startswith("PyQt5"):
@@ -139,6 +140,56 @@ class WorkbenchTests(unittest.TestCase):
             win.guide_button.click()
         self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), ROOT / "README.md")
         win.close()
+
+    def test_data_button_opens_record_browser_and_retains_folder_access(self):
+        root = self.config.parent
+        with patch("workbench.ROOT", root), patch("workbench.RecordBrowser") as browser:
+            self.window.data_button.click()
+            browser.assert_called_once_with(root / "data", self.window)
+            browser.return_value.exec_.assert_called_once()
+        view = RecordBrowser(root / "data")
+        self.addCleanup(view.deleteLater)
+        self.assertFalse(view.materials.isEnabled() or view.open_run.isEnabled() or view.export.isEnabled())
+        with patch("record_browser.G.QDesktopServices.openUrl") as open_url:
+            view.open_folder(view.root)
+            self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), root / "data")
+
+    def test_history_filters_by_saved_id_and_uses_both_identifiers(self):
+        root = self.config.parent / "旧目录" / "data"
+        for category, key in (("真实实验", "v1"), ("真实实验", "v2"), ("演示", "v3")):
+            run = root / category / "P01" / key
+            run.mkdir(parents=True)
+            data = dict(profile_id=key, profile_name="同名版本", participant="P001", batch="I",
+                        status="completed", odor_manifest=[dict(channel=1, operator_label=key)])
+            (run / "session.json").write_text(json.dumps(data), encoding="utf-8")
+        view = RecordBrowser(self.config.parent / "data")
+        self.addCleanup(view.deleteLater)
+        with patch("record_browser.W.QFileDialog.getExistingDirectory", return_value=str(root)):
+            view.choose_root()
+        self.assertEqual(view.versions.count(), 3)
+        self.assertEqual(view.table.rowCount(), 2)
+        self.assertIn("P01", view.hint.text())
+        view.versions.setCurrentIndex(1)
+        self.assertEqual(view.table.rowCount(), 1)
+        key = view.versions.currentData()[0]
+        self.assertIn(key, view.detail.text())
+        for text in ("p01", "p001", "同名版本", key):
+            view.search.setText(text)
+            self.assertEqual(view.selected().materials[0][3], key)
+        self.assertTrue(view.materials.isEnabled())
+        with patch("record_browser.G.QDesktopServices.openUrl") as open_url:
+            view.open_run.click()
+            self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), root / "真实实验" / "P01" / key)
+        view.search.setText("不存在")
+        self.assertFalse(view.open_run.isEnabled() or view.materials.isEnabled())
+        view.search.clear()
+        view.category.setCurrentIndex(1)
+        self.assertEqual(view.selected().version_id, "v3")
+        with patch("record_browser.W.QFileDialog.getSaveFileName", return_value=(str(root/"记录.csv"), "")):
+            view.export.click()
+        index = (root/"记录.csv").read_text(encoding="utf-8-sig")
+        self.assertIn("v3", index)
+        self.assertNotIn("真实实验", index)
 
     def test_practice_defaults_follow_batch_and_manual_choice_is_sent(self):
         win = self.window

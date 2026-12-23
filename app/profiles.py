@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from storage import atomic_write_text
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "config" / "config.json"
 CONFIG_TEMPLATE = DEFAULT_CONFIG.with_name("defaults.json")
+BUILTIN_PROFILES = ("original", "demo20")
 CONFIG_FIELDS = {
     "active_profile", "batch", "fullscreen", "window_size", "white_s", "yellow_s", "green_s",
     "delay_ms", "inter_trial_s", "question_gap_s", "response_timeout_s", "rest_every",
@@ -166,10 +168,15 @@ def _text(value, title):
     return value.strip()
 
 
-def profile_path(config_path, profile_id):
+def _profile_folder(config_path, deleted):
+    folder = Path(config_path).parent / "profiles"
+    return folder / "已删除" if deleted else folder
+
+
+def profile_path(config_path, profile_id, *, deleted=False):
     if not isinstance(profile_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", profile_id):
         raise ValueError("材料版本 ID 无效，请从版本列表选择。")
-    return Path(config_path).parent / "profiles" / (profile_id + ".json")
+    return _profile_folder(config_path, deleted) / (profile_id + ".json")
 
 
 def _slot(row, slot, box_name, ids, legacy):
@@ -257,8 +264,8 @@ def validate_profile(profile):
     return result
 
 
-def load_profile(config_path, profile_id):
-    path = profile_path(config_path, profile_id)
+def load_profile(config_path, profile_id, *, deleted=False):
+    path = profile_path(config_path, profile_id, deleted=deleted)
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     profile = validate_profile(raw)
     if raw.get("id") != profile_id or "schema" not in raw:
@@ -268,14 +275,14 @@ def load_profile(config_path, profile_id):
     return profile
 
 
-def list_profiles(config_path):
+def list_profiles(config_path, *, deleted=False):
     versions, errors = [], []
-    folder = Path(config_path).parent / "profiles"
+    folder = _profile_folder(config_path, deleted)
     for path in sorted(folder.glob("*.json"), reverse=True):
         if ".recovery_" in path.name:
             continue
         try:
-            versions.append(load_profile(config_path, path.stem))
+            versions.append(load_profile(config_path, path.stem, deleted=deleted))
         except (OSError, ValueError) as exc:
             errors.append(f"{path.name}  {exc}")
     return versions, errors
@@ -289,7 +296,7 @@ def save_profile(config_path, draft):
     profile.update(id=now.strftime("v%Y%m%d_%H%M%S_") + uuid4().hex[:8],
                    schema=3, saved_at=now.isoformat(timespec="seconds"), based_on=draft.get("id"))
     path = profile_path(config_path, profile["id"])
-    if path.exists():
+    if path.exists() or profile_path(config_path, profile["id"], deleted=True).exists():
         raise FileExistsError(path)
     atomic_write_text(path, json.dumps(profile, ensure_ascii=False, indent=2) + "\n")
     return profile
@@ -306,6 +313,41 @@ def activate_profile(config_path, profile_id):
                    execute_hardware=False, mapping_confirmed=False,
                    delay_calibrated=False)
         atomic_write_text(path, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+
+
+def active_profile_id(config_path):
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("active_profile"), str):
+        raise ValueError("本机配置缺少当前版本，请检查 config.json。")
+    return cfg["active_profile"]
+
+
+def move_profile(config_path, profile, *, restore=False):
+    """Move one saved table in or out of the local bin. Never modify a session."""
+    config = Path(config_path)
+    key = profile["id"]
+    source = profile_path(config, key, deleted=restore)
+    target = profile_path(config, key, deleted=not restore)
+    if key.casefold() in BUILTIN_PROFILES:
+        raise ValueError("内置材料表不能删除或替换。")
+    for path in (source, target):
+        if path.resolve() != config.parent.resolve() / path.relative_to(config.parent):
+            raise ValueError("材料表或其目录是链接，请检查文件位置。")
+    if os.path.lexists(target):
+        raise ValueError("目标位置已有相同版本 ID，未覆盖任何文件。")
+    if load_profile(config, key, deleted=restore) != profile:
+        raise ValueError("材料表已在其他位置修改，请重新打开版本管理后再核对。")
+
+    active = active_profile_id(config)
+    target.parent.mkdir(exist_ok=True)
+    # Windows rename refuses to overwrite a concurrent restore or deletion.
+    source.rename(target)
+    if not restore and active == key:
+        try:
+            activate_profile(config, "original")
+        except (OSError, ValueError):
+            target.rename(source)
+            raise
 
 
 def material_table(profile, batch=None):

@@ -50,7 +50,8 @@ class PortablePackageTests(unittest.TestCase):
 
     def test_only_allowlisted_materials_and_clean_settings_round_trip(self):
         for name in ("archive/old.py", "data/session.json", "设备检查记录/notes.md",
-                     "config/profiles/original.recovery_1.json", "config/local.json", "tests/cache/a.py",
+                     "config/profiles/original.recovery_1.json", "config/profiles/已删除/old.json",
+                     "config/local.json", "tests/cache/a.py",
                      "windows/python_path.txt", "windows/my_setup.cmd", "docs/private.csv",
                      ".venv/run.py", "app/__pycache__/session.pyc", "releases/older.zip"):
             file = self.root / name

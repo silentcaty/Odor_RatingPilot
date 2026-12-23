@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 from datetime import datetime
 from pathlib import Path
 
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
-from profiles import (FIELDS, ROLES, activate_profile, blank_profile, from_materials,
-                      layout as resolve_channels, list_profiles, material_table, materials, save_profile)
+from profiles import (BUILTIN_PROFILES, FIELDS, ROLES, activate_profile, active_profile_id, blank_profile,
+                      from_materials, layout as resolve_channels, list_profiles, material_table,
+                      materials, move_profile, save_profile)
 from storage import atomic_write_text
 from theme import CheckBox, CountBox, label
 
@@ -169,6 +169,122 @@ class Sheet(W.QTableWidget):
         self.itemChanged.emit(self.item(r, c))
 
 
+class ProfileManager(W.QDialog):
+    """Manage saved versions without changing their identity or editing any past sessions."""
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.editor = editor
+        self.setWindowTitle("管理材料版本")
+        self.resize(860, 420)
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
+        switcher = W.QFrame()
+        switcher.setObjectName("switcher")
+        self.saved = button("材料版本", None, "segment")
+        self.deleted = button("已删除", None, "segment")
+        segments = row(self.saved, self.deleted)
+        segments.setContentsMargins(3, 3, 3, 3)
+        segments.setSpacing(1)
+        switcher.setLayout(segments)
+        for control in (self.saved, self.deleted):
+            control.setAutoDefault(False)
+            control.setCheckable(True)
+            control.setAutoExclusive(True)
+        self.saved.setChecked(True)
+        self.deleted.toggled.connect(self.refresh)
+        self.hint = label("")
+        self.hint.setWordWrap(True)
+        self.hint.setAlignment(C.Qt.AlignRight | C.Qt.AlignVCenter)
+        header = row(switcher, self.hint)
+        header.setStretch(1, 1)
+        layout.addLayout(header)
+        self.table = W.QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["版本名称", "类型", "气味数", "保存时间", "版本 ID"])
+        self.table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(W.QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, W.QHeaderView.Stretch)
+        for col, width in enumerate((72, 72, 154, 244), 1):
+            self.table.setColumnWidth(col, width)
+        layout.addWidget(self.table)
+        self.remove = button("删除此版…", self.move, "warning")
+        self.remove.setAutoDefault(False)
+        self.use = button("使用此版", self.choose, "primary")
+        self.restore = button("恢复此版", self.move, "primary")
+        layout.addLayout(row(self.remove, None, button("关闭", self.reject), self.use, self.restore))
+        self.table.itemSelectionChanged.connect(self.update_actions)
+        self.refresh()
+
+    def refresh(self):
+        deleted = self.deleted.isChecked()
+        if deleted:
+            self.profiles, errors = list_profiles(self.editor.config, deleted=True)
+            if errors:
+                W.QMessageBox.warning(self, "已删除版本读取提示", "\n".join(errors))
+            hint = "恢复后保留原名称和版本 ID。" if self.profiles else "暂无已删除版本。"
+        else:
+            self.profiles = list(self.editor.profiles.values())
+            hint = "只能删除自建表。删除后可恢复，实验数据会保留。"
+        self.hint.setText(hint)
+        self.remove.setVisible(not deleted)
+        self.use.setVisible(not deleted)
+        self.restore.setVisible(deleted)
+        with C.QSignalBlocker(self.table):
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self.profiles))
+            for i, profile in enumerate(self.profiles):
+                kind = "内置" if profile["id"].casefold() in BUILTIN_PROFILES else "自建"
+                when = profile["saved_at"][:16].replace("T", " ") or "—"
+                values = (profile["name"], kind, len(materials(profile)), when, profile["id"])
+                for col, value in enumerate(values):
+                    item = display_item(value)
+                    item.setToolTip(item.text())
+                    self.table.setItem(i, col, item)
+                if profile == self.editor.current:
+                    self.table.selectRow(i)
+        self.update_actions()
+
+    def update_actions(self):
+        rows = self.table.selectionModel().selectedRows()
+        self.selected = self.profiles[rows[0].row()] if rows else None
+        custom = self.selected is not None and self.selected["id"].casefold() not in BUILTIN_PROFILES
+        self.remove.setEnabled(custom)
+        self.restore.setEnabled(custom)
+        self.use.setEnabled(self.selected is not None)
+
+    def choose(self):
+        self.editor.select(self.editor.versions.findData(self.selected["id"]))
+        self.accept()
+
+    def move(self):
+        profile = self.selected
+        restore = self.deleted.isChecked()
+        if not restore:
+            message = (f'将「{profile["name"]}」移到「已删除」？\n版本 ID  {profile["id"]}\n\n'
+                       '可以随时恢复。已采集的数据不会改变。')
+            if profile == self.editor.current and profile["schema"] == 3:
+                message += "\n删除当前版本后将切回内置材料表。"
+            if not confirm(self, "删除材料版本", message):
+                return
+        try:
+            move_profile(self.editor.config, profile, restore=restore)
+            self.editor.reload(preserve_selection=True)
+            if restore:
+                self.saved.setChecked(True)
+                self.table.selectRow(self.editor.versions.findData(profile["id"]))
+                self.hint.setText("已恢复。点「使用此版」切换到这张表。")
+            else:
+                self.refresh()
+                self.hint.setText("已移到「已删除」，可在那里恢复。")
+        except (ValueError, OSError) as exc:
+            W.QMessageBox.warning(self, "未能恢复版本" if restore else "未能删除版本", str(exc))
+
+
 class MaterialEditor(W.QWidget):
     changed = C.pyqtSignal()
 
@@ -228,8 +344,10 @@ class MaterialEditor(W.QWidget):
         self.more = button("···", None, "more")
         self.more.setFixedSize(32, 32)
         self.more.setAccessibleName("更多材料操作")
-        self.more.setToolTip("调整数量、显示更多字段或导出安装表")
+        self.more.setToolTip("管理材料版本、调整数量、显示更多字段或导出安装表")
         menu = W.QMenu(self.more)
+        self.manage_action = menu.addAction("管理材料版本…", self.manage_versions)
+        menu.addSeparator()
         menu.addAction("调整材料总数…", self.resize_materials)
         menu.addAction(self.advanced)
         menu.addSeparator()
@@ -303,8 +421,8 @@ class MaterialEditor(W.QWidget):
         if not enabled:
             self.table.horizontalScrollBar().setValue(0)
 
-    def reload(self):
-        active = json.loads(self.config.read_text(encoding="utf-8-sig"))["active_profile"]
+    def reload(self, preserve_selection=False):
+        active = active_profile_id(self.config)
         profiles, errors = list_profiles(self.config)
         self.profiles = {p["id"]: p for p in profiles}
         self.versions.clear()
@@ -314,8 +432,12 @@ class MaterialEditor(W.QWidget):
             suffix = f"    {when}" if when else ""
             self.versions.addItem(f'{prefix}{profile["name"]}{suffix}', profile["id"])
             self.versions.setItemData(self.versions.count()-1, profile["id"], C.Qt.ToolTipRole)
-        self.versions.setCurrentIndex(self.versions.findData(active))
-        self.show_version(self.profiles.get(active))
+        # A temporary demo selection can differ from the profile saved in config.json.
+        keep = preserve_selection and self.current and self.current == self.profiles.get(self.current["id"])
+        selected = self.current["id"] if keep else active
+        self.versions.setCurrentIndex(self.versions.findData(selected))
+        if not keep:
+            self.show_version(self.profiles.get(active))
         if active not in self.profiles:
             errors.insert(0, "找不到默认材料版本。请选择可用版本，或填写新表并另存。")
         if errors:
@@ -420,6 +542,7 @@ class MaterialEditor(W.QWidget):
         for field in (self.save_button, self.cancel_button, self.name_label, self.name):
             field.setVisible(waiting)
         self.export_action.setEnabled(not waiting)
+        self.manage_action.setEnabled(not self.modified)
         self.export_button.setEnabled(not waiting)
         state = "未保存    ·    " if waiting else ""
         delays = sum(bool(self.table.item(i, CONCENTRATION+1+EXTRA.index("onset_delay_ms")).text().strip())
@@ -429,6 +552,18 @@ class MaterialEditor(W.QWidget):
 
     def can_discard(self):
         return not self.modified or confirm(self, "尚未保存", "放弃本次材料修改？已保存的版本会保留。")
+
+    def manage_versions(self):
+        if self.modified:
+            return
+        try:
+            self.reload(preserve_selection=True)
+        except (OSError, ValueError) as exc:
+            W.QMessageBox.warning(self, "无法打开版本管理", str(exc))
+            return
+        dialog = ProfileManager(self)
+        dialog.exec_()
+        dialog.deleteLater()
 
     def select(self, index):
         previous = self.current["id"] if self.current else None

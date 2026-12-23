@@ -1,0 +1,248 @@
+"""Operator view of the material version saved in each experiment folder."""
+from collections import Counter
+from html import escape
+from pathlib import Path
+
+from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+
+from editor import Choice, button, row
+from records import scan, export_index
+from theme import label
+
+
+def _table(titles, widths):
+    table = W.QTableWidget(0, len(titles))
+    table.setHorizontalHeaderLabels(titles)
+    table.setAlternatingRowColors(True)
+    table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+    table.setSelectionMode(W.QAbstractItemView.SingleSelection)
+    table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
+    table.setStyleSheet("QTableWidget::item { padding: 0 5px; } "
+                        "QTableWidget::item:focus { padding: 0 4px; }")
+    table.horizontalHeader().setDefaultAlignment(C.Qt.AlignLeft | C.Qt.AlignVCenter)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(36)
+    for column, width in enumerate(widths):
+        if width:
+            table.setColumnWidth(column, width)
+        else:
+            table.horizontalHeader().setSectionResizeMode(column, W.QHeaderView.Stretch)
+    return table
+
+
+def _fill(table, rows):
+    table.clearContents()
+    table.setRowCount(len(rows))
+    for i, cells in enumerate(rows):
+        for j, text in enumerate(cells):
+            cell = W.QTableWidgetItem(text or "—")
+            cell.setToolTip(escape(text))
+            table.setItem(i, j, cell)
+
+
+def _line(style=""):
+    field = label("", style)
+    field.setTextFormat(C.Qt.PlainText)
+    field.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+    field.setWordWrap(True)
+    return field
+
+
+class RecordBrowser(W.QDialog):
+    def __init__(self, root, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("数据目录")
+        self.setWindowFlag(C.Qt.WindowContextHelpButtonHint, False)
+        screen = W.QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1060, screen.width()-48), min(670, screen.height()-64))
+        self.root = Path(root)
+        self.filtered = []
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(23, 19, 23, 18)
+        layout.setSpacing(13)
+        layout.addLayout(row(label("实验记录", "title"), None,
+                             button("切换数据目录…", self.choose_root, "quiet"),
+                             button("打开数据目录", lambda: self.open_folder(self.root))))
+        self.path = _line("muted")
+        layout.addWidget(self.path)
+        self.category = Choice()
+        self.category.addItems(["真实实验", "演示"])
+        self.category.setMinimumWidth(142)
+        self.versions = Choice()
+        self.versions.setMinimumWidth(195)
+        self.versions.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.versions.setAccessibleName("按材料版本筛选")
+        self.search = W.QLineEdit()
+        self.search.setPlaceholderText("搜索被试编号、材料版本或 ID")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(222)
+        filters = row(self.category, self.versions, self.search, button("刷新", self.reload))
+        filters.setStretch(1, 5)
+        filters.setStretch(2, 4)
+        layout.addLayout(filters)
+        self.summary = _line("muted")
+        layout.addWidget(self.summary)
+        self.table = _table(["开始时间", "被试编号", "材料版本", "批次", "评分任务", "状态"],
+                            [172, 108, 0, 70, 114, 140])
+        self.table.horizontalHeader().setMinimumSectionSize(64)
+        layout.addWidget(self.table, 1)
+        self.detail = _line()
+        self.hint = _line("muted")
+        layout.addWidget(self.detail)
+        layout.addWidget(self.hint)
+        self.export = button("导出清单…", self.save_index, "quiet")
+        self.materials = button("查看当时材料", self.show_materials)
+        self.open_run = button("打开本次文件夹", self.open_selected, "primary")
+        layout.addLayout(row(self.export, None, self.materials, self.open_run))
+        for b in self.findChildren(W.QPushButton):
+            b.setAutoDefault(False)
+        self.category.currentIndexChanged.connect(self.reload)
+        self.versions.currentIndexChanged.connect(self.apply_filters)
+        self.search.textChanged.connect(self.apply_filters)
+        self.table.itemSelectionChanged.connect(self.update_detail)
+        self.table.cellDoubleClicked.connect(self.show_materials)
+        self.reload()
+
+    def choose_root(self):
+        selected = W.QFileDialog.getExistingDirectory(self, "选择旧版的 data 文件夹", str(self.root.parent))
+        if not selected:
+            return
+        root = Path(selected)
+        category = root.name if root.name in ("真实实验", "演示") else None
+        if category:
+            root = root.parent
+        if not any((root / c).is_dir() for c in ("真实实验", "演示")):
+            W.QMessageBox.information(self, "请选择数据目录", "请选择包含「真实实验」或「演示」的 data 文件夹。")
+            return
+        self.root = root
+        self.search.clear()
+        self.category.blockSignals(True)
+        self.category.setCurrentText(category or ("真实实验" if (root / "真实实验").is_dir() else "演示"))
+        self.category.blockSignals(False)
+        self.reload()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.table.setColumnHidden(4, event.size().width() < 910)
+        self.update_detail()
+
+    def reload(self):
+        self.path.setText(str(self.root))
+        try:
+            self.records = scan(self.root / self.category.currentText())
+        except OSError as exc:
+            self.records = []
+            W.QMessageBox.warning(self, "无法读取数据目录", str(exc))
+        self.versions.blockSignals(True)
+        self.versions.clear()
+        self.versions.addItem("全部材料版本")
+        names = {r.version_key: r.version for r in self.records}
+        counts = Counter(names.values())
+        self.version_titles = {}
+        for key, name in names.items():
+            title = f"{name}  ·  {key[0]}" if key[0] and name != key[0] else name
+            self.versions.addItem(title, key)
+            self.version_titles[key] = title if counts[name] > 1 else name
+        self.versions.blockSignals(False)
+        self.apply_filters()
+
+    def apply_filters(self):
+        key = self.versions.currentData()
+        self.filtered = [r for r in self.records if (key is None or key == r.version_key)
+                         and r.matches(self.search.text())]
+        done = sum(r.state == "已完成" for r in self.filtered)
+        self.summary.setText(f"{len(self.filtered)} 条记录    ·    已完成 {done} 批"
+                             if self.filtered else "没有匹配的记录。请检查类别、数据目录或筛选条件。")
+        self.table.blockSignals(True)
+        self.table.setUpdatesEnabled(False)
+        _fill(self.table, [(r.date, r.participant, self.version_titles[r.version_key], r.batch, r.task,
+                            r.state + (" · 需核对" if r.notice and r.state != "待核对" else ""))
+                           for r in self.filtered])
+        for i, r in enumerate(self.filtered):
+            if not r.version_id:
+                self.table.item(i, 2).setForeground(G.QColor("#74747c"))
+            if r.notice or r.state == "出错":
+                self.table.item(i, 5).setForeground(G.QColor("#a14d00"))
+        if self.filtered:
+            self.table.selectRow(0)
+        self.table.setUpdatesEnabled(True)
+        self.table.blockSignals(False)
+        self.export.setEnabled(bool(self.filtered))
+        self.update_detail()
+
+    def selected(self):
+        i = self.table.currentRow()
+        if 0 <= i < len(self.filtered) and self.table.selectionModel().hasSelection():
+            return self.filtered[i]
+
+    def update_detail(self):
+        r = self.selected()
+        self.materials.setEnabled(bool(r and r.materials))
+        self.open_run.setEnabled(bool(r))
+        if not r:
+            self.detail.clear()
+            self.hint.setText("旧版数据仍在原文件夹，可用「切换数据目录」查看。")
+            return
+        parts = [r.participant, r.version]
+        if r.version_id:
+            parts.append("ID  " + r.version_id)
+        if r.materials:
+            parts.append(f"{len(r.materials)} 种气味")
+        if self.table.isColumnHidden(4) and r.task:
+            parts.append(r.task)
+        self.detail.setText("   ·   ".join(parts))
+        hints = []
+        if r.notice:
+            hints.append(r.notice)
+        if r.folder_id != r.participant:
+            hints.append(f"文件夹为 {r.folder_id}，记录内编号为 {r.participant}")
+        if not r.version_id:
+            hints.append("缺少版本 ID，请按当时的材料清单核对" if r.materials else "无法确认材料版本")
+        self.hint.setText("。".join(hints) or "版本和气味取自本次记录，修改材料表不会改变这里的内容。")
+
+    def show_materials(self):
+        r = self.selected()
+        if not r or not r.materials:
+            return
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle("当时的气味材料")
+        dialog.resize(min(self.width(), 770), min(self.height(), 575))
+        layout = W.QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 18, 20, 16)
+        title = _line("section")
+        title.setText(f"{r.participant}   ·   {r.batch} 批   ·   {r.version}")
+        layout.addWidget(title)
+        note = _line("muted")
+        note.setText((f"版本 ID   {r.version_id}" if r.version_id else "本次未保存版本 ID")
+                     + "    ·    仅列记录中的气味，空缺信息用 — 表示。")
+        layout.addWidget(note)
+        table = _table(["通道", "瓶号", "材料编号", "材料名称", "浓度"], [80, 80, 114, 0, 135])
+        _fill(table, [(ch, bottle, code, name, concentration + unit if concentration else "")
+                      for ch, bottle, code, name, concentration, unit in r.materials])
+        layout.addWidget(table, 1)
+        layout.addLayout(row(None, button("关闭", dialog.accept)))
+        dialog.exec_()
+
+    def open_selected(self):
+        r = self.selected()
+        if r:
+            self.open_folder(r.folder)
+
+    def open_folder(self, folder):
+        if not folder.is_dir() or not G.QDesktopServices.openUrl(C.QUrl.fromLocalFile(str(folder))):
+            W.QMessageBox.warning(self, "无法打开文件夹", str(folder))
+
+    def save_index(self):
+        filename, _ = W.QFileDialog.getSaveFileName(
+            self, "另存当前筛选的材料版本清单", str(self.root / (self.category.currentText() + "_材料版本清单.csv")),
+            "CSV 表格 (*.csv)", options=W.QFileDialog.DontConfirmOverwrite)
+        if not filename:
+            return
+        try:
+            export_index(filename, self.filtered)
+        except FileExistsError:
+            W.QMessageBox.information(self, "已有同名文件", "请换一个文件名，原文件已保留。")
+        except OSError as exc:
+            W.QMessageBox.warning(self, "导出失败", str(exc))
