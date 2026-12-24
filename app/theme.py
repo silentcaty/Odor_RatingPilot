@@ -1,8 +1,8 @@
 """Visual defaults for the operator console process only."""
-import os
-from pathlib import Path
 
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W
+
+from monitor_ui import ui_family
 
 
 STYLE = """
@@ -90,24 +90,13 @@ QScrollBar::add-page, QScrollBar::sub-page {background:transparent;}
 
 def setup_theme(app):
     app.setStyle("Fusion")
-    database = G.QFontDatabase()
-    if app.platformName() == "offscreen" and not database.families():
-        fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-        for filename in ("msyh.ttc", "msyhbd.ttc", "msyh.ttf", "simhei.ttf"):
-            if (fonts / filename).is_file():
-                database.addApplicationFont(str(fonts / filename))
-    available = set(database.families())
-    for family in ("PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑",
-                   "Noto Sans CJK SC", "Source Han Sans SC", "SimHei", "SimSun"):
-        if family in available:
-            font = G.QFont(family)
-            font.setStyleStrategy(G.QFont.PreferAntialias)
-            font.setHintingPreference(G.QFont.PreferVerticalHinting)
-            app.setFont(font)
-            break
+    font = G.QFont(ui_family())
+    font.setStyleStrategy(G.QFont.StyleStrategy.PreferAntialias)
+    font.setHintingPreference(G.QFont.HintingPreference.PreferVerticalHinting)
+    app.setFont(font)
     palette = app.style().standardPalette()
-    palette.setColor(G.QPalette.Highlight, G.QColor("#007aff"))
-    palette.setColor(G.QPalette.PlaceholderText, G.QColor("#86868b"))
+    palette.setColor(G.QPalette.ColorRole.Highlight, G.QColor("#007aff"))
+    palette.setColor(G.QPalette.ColorRole.PlaceholderText, G.QColor("#86868b"))
     app.setPalette(palette)
     app.setStyleSheet(STYLE)
 
@@ -115,7 +104,7 @@ def setup_theme(app):
 def label(text, name="muted"):
     widget = W.QLabel(text)
     widget.setObjectName(name)
-    widget.setTextFormat(C.Qt.PlainText)
+    widget.setTextFormat(C.Qt.TextFormat.PlainText)
     return widget
 
 
@@ -130,18 +119,19 @@ def separator(vertical=False):
 
 
 class CountBox(W.QSpinBox):
-    """Paint the native spin targets consistently under Qt 5 style sheets."""
+    """Paint the native spin targets consistently under Qt style sheets."""
     def paintEvent(self, event):
         super().paintEvent(event)
         option = W.QStyleOptionSpinBox()
         self.initStyleOption(option)
         painter = G.QPainter(self)
-        painter.setRenderHint(G.QPainter.Antialiasing)
-        for control, step, sign in ((W.QStyle.SC_SpinBoxUp, self.StepUpEnabled, -1),
-                                    (W.QStyle.SC_SpinBoxDown, self.StepDownEnabled, 1)):
-            area = self.style().subControlRect(W.QStyle.CC_SpinBox, option, control, self)
+        painter.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+        for control, step, sign in ((W.QStyle.SubControl.SC_SpinBoxUp, self.StepEnabledFlag.StepUpEnabled, -1),
+                                    (W.QStyle.SubControl.SC_SpinBoxDown, self.StepEnabledFlag.StepDownEnabled, 1)):
+            area = self.style().subControlRect(W.QStyle.ComplexControl.CC_SpinBox, option, control, self)
             shade = "#526988" if self.isEnabled() and option.stepEnabled & step else "#b7c2d3"
-            painter.setPen(G.QPen(G.QColor(shade), 1.6, C.Qt.SolidLine, C.Qt.RoundCap, C.Qt.RoundJoin))
+            painter.setPen(G.QPen(G.QColor(shade), 1.6, C.Qt.PenStyle.SolidLine,
+                                  C.Qt.PenCapStyle.RoundCap, C.Qt.PenJoinStyle.RoundJoin))
             x, y = area.center().x() - 2, area.center().y() - sign * 2
             painter.drawPolyline(G.QPolygonF([
                 C.QPointF(x-3.5, y-sign*1.5), C.QPointF(x, y+sign*1.5), C.QPointF(x+3.5, y-sign*1.5)]))
@@ -152,9 +142,9 @@ class CheckBox(W.QCheckBox):
         super().paintEvent(event)
         option = W.QStyleOptionButton()
         self.initStyleOption(option)
-        area = self.style().subElementRect(W.QStyle.SE_CheckBoxIndicator, option, self)
+        area = self.style().subElementRect(W.QStyle.SubElement.SE_CheckBoxIndicator, option, self)
         painter = G.QPainter(self)
-        painter.setRenderHint(G.QPainter.Antialiasing)
+        painter.setRenderHint(G.QPainter.RenderHint.Antialiasing)
         painter.translate(area.topLeft())
         painter.scale(area.width()/16, area.height()/16)
         active = self.isChecked() or self.hasFocus() or self.underMouse()
@@ -165,28 +155,29 @@ class CheckBox(W.QCheckBox):
         painter.setBrush(G.QColor(color if self.isChecked() else "#fff" if self.isEnabled() else "#f4f6fa"))
         painter.drawRoundedRect(C.QRectF(0.75, 0.75, 14.5, 14.5), 3.5, 3.5)
         if self.isChecked():
-            painter.setPen(G.QPen(G.QColor("#fff"), 1.8, C.Qt.SolidLine, C.Qt.RoundCap, C.Qt.RoundJoin))
+            painter.setPen(G.QPen(G.QColor("#fff"), 1.8, C.Qt.PenStyle.SolidLine,
+                                  C.Qt.PenCapStyle.RoundCap, C.Qt.PenJoinStyle.RoundJoin))
             painter.drawPolyline(G.QPolygonF([C.QPointF(4, 8), C.QPointF(7, 11), C.QPointF(12, 5)]))
 
 
 def icon(kind, color="#516987"):
     """Simple scalable line icons, drawn with Qt without external assets."""
     result = G.QIcon()
-    for mode, shade in ((G.QIcon.Normal, color), (G.QIcon.Selected, "#2754c8"),
-                        (G.QIcon.Disabled, "#a0aec0")):
+    for mode, shade in ((G.QIcon.Mode.Normal, color), (G.QIcon.Mode.Selected, "#2754c8"),
+                        (G.QIcon.Mode.Disabled, "#a0aec0")):
         pix = G.QPixmap(72, 72)
         pix.setDevicePixelRatio(3)
-        pix.fill(C.Qt.transparent)
+        pix.fill(C.Qt.GlobalColor.transparent)
         p = G.QPainter(pix)
-        p.setRenderHint(G.QPainter.Antialiasing)
-        pen = G.QPen(G.QColor(shade), 1.7, C.Qt.SolidLine, C.Qt.RoundCap, C.Qt.RoundJoin)
+        p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+        pen = G.QPen(G.QColor(shade), 1.7, C.Qt.PenStyle.SolidLine, C.Qt.PenCapStyle.RoundCap, C.Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
 
         def stroke(*points):
             p.drawPolyline(G.QPolygonF([C.QPointF(x, y) for x, y in points]))
 
         if kind == "logo":
-            p.setPen(C.Qt.NoPen)
+            p.setPen(C.Qt.PenStyle.NoPen)
             gradient = G.QLinearGradient(0, 0, 22, 24)
             gradient.setColorAt(0., G.QColor("#42B9FF"))
             gradient.setColorAt(.6, G.QColor("#067BFB"))

@@ -168,7 +168,7 @@ class SignalViewerTests(unittest.TestCase):
             self.timer.stop.assert_called()
             self.windows[-1].close.assert_called()
 
-        self.app.exec_.side_effect = interact
+        self.app.exec.side_effect = interact
         with patch.dict(sys.modules, {"serial": None}):
             viewer.main(["--latest", "--seconds", "5"])
         self.assertTrue(all(win.source.samples.handle is None for win in self.windows))
@@ -196,7 +196,7 @@ class SignalViewerTests(unittest.TestCase):
             self.tick(35)
             self.windows[-1].close.assert_called()
 
-        self.app.exec_.side_effect = interact
+        self.app.exec.side_effect = interact
         with patch.dict(sys.modules, {"serial": serial, "serial.tools": tools}), \
                 patch("respiration.RespirationRecorder", side_effect=factory), redirect_stdout(io.StringIO()):
             viewer.main(["--serial", "--port", "MOCK", "--guide"])
@@ -214,7 +214,7 @@ class SignalViewerTests(unittest.TestCase):
         serial = types.SimpleNamespace(Serial=Mock(return_value=wire))
         tools = types.SimpleNamespace(list_ports=Mock(comports=lambda: []))
         recorder.status.side_effect = [{"state": "running"}, OSError("read failed")]
-        self.app.exec_.side_effect = lambda: self.tick(.1)
+        self.app.exec.side_effect = lambda: self.tick(.1)
         with patch.dict(sys.modules, {"serial": serial, "serial.tools": tools}), \
                 patch("respiration.RespirationRecorder", return_value=recorder), redirect_stdout(io.StringIO()), \
                 self.assertRaisesRegex(OSError, "read failed"):

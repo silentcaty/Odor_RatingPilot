@@ -1,7 +1,7 @@
 """Qt-only drawing primitives shared by the two non-activating monitors."""
 from functools import lru_cache
 from typing import NamedTuple
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W, font_families
 
 INK = "#202024"
 MUTED = "#64646D"
@@ -44,9 +44,9 @@ def phase_tone(key):
 
 @lru_cache(maxsize=1)
 def ui_family():
-    available = set(G.QFontDatabase().families())
-    for name in ("PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑",
-                 "Noto Sans CJK SC", "Source Han Sans CN", "SimHei", "SimSun"):
+    available = font_families()
+    for name in ("PingFang SC", "Heiti SC", "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑",
+                 "Noto Sans CJK SC", "Source Han Sans SC", "Source Han Sans CN", "SimHei", "SimSun"):
         if name in available:
             return name
     return W.QApplication.font().family()
@@ -56,34 +56,34 @@ def ui_family():
 def face(size, bold=False):
     font = G.QFont(ui_family())
     font.setPixelSize(size)
-    font.setStyleStrategy(G.QFont.PreferAntialias)
-    font.setHintingPreference(G.QFont.PreferVerticalHinting)
-    font.setWeight(G.QFont.DemiBold if bold else G.QFont.Normal)
+    font.setStyleStrategy(G.QFont.StyleStrategy.PreferAntialias)
+    font.setHintingPreference(G.QFont.HintingPreference.PreferVerticalHinting)
+    font.setWeight(G.QFont.Weight.DemiBold if bold else G.QFont.Weight.Normal)
     return font
 
 
-def text(p, x, y, w, h, label, color=INK, size=13, bold=False, align=C.Qt.AlignLeft):
+def text(p, x, y, w, h, label, color=INK, size=13, bold=False, align=C.Qt.AlignmentFlag.AlignLeft):
     if w < 1 or h < 1:
         return
     p.setFont(face(size, bold))
     p.setPen(G.QColor(color))
-    value = p.fontMetrics().elidedText(str(label), C.Qt.ElideRight, int(w))
-    p.drawText(C.QRect(int(x), int(y), int(w), int(h)), align | C.Qt.AlignVCenter, value)
+    value = p.fontMetrics().elidedText(str(label), C.Qt.TextElideMode.ElideRight, int(w))
+    p.drawText(C.QRect(int(x), int(y), int(w), int(h)), align | C.Qt.AlignmentFlag.AlignVCenter, value)
 
 
 def rounded(p, rect, fill, radius=5, border=None):
     p.save()
-    p.setRenderHint(G.QPainter.Antialiasing)
+    p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
     p.setBrush(G.QColor(fill))
-    p.setPen(G.QColor(border) if border else C.Qt.NoPen)
+    p.setPen(G.QColor(border) if border else C.Qt.PenStyle.NoPen)
     p.drawRoundedRect(C.QRectF(rect), radius, radius)
     p.restore()
 
 
 def dot(p, x, y, color, radius=3):
     p.save()
-    p.setRenderHint(G.QPainter.Antialiasing)
-    p.setPen(C.Qt.NoPen)
+    p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+    p.setPen(C.Qt.PenStyle.NoPen)
     p.setBrush(G.QColor(color))
     p.drawEllipse(C.QPointF(x, y), radius, radius)
     p.restore()
@@ -91,14 +91,14 @@ def dot(p, x, y, color, radius=3):
 
 def badge(p, rect, label, tone):
     rounded(p, rect, tone.wash, 5)
-    text(p, rect.x()+4, rect.y(), rect.width()-8, rect.height(), label, tone.ink, 12, True, C.Qt.AlignCenter)
+    text(p, rect.x()+4, rect.y(), rect.width()-8, rect.height(), label, tone.ink, 12, True, C.Qt.AlignmentFlag.AlignCenter)
 
 
 def icon(p, x, y, signal=False):
     rounded(p, C.QRect(x, y, 27, 27), "#E9EFFF", 7)
     p.save()
-    p.setRenderHint(G.QPainter.Antialiasing)
-    p.setPen(G.QPen(G.QColor(BLUE), 1.75, C.Qt.SolidLine, C.Qt.RoundCap, C.Qt.RoundJoin))
+    p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+    p.setPen(G.QPen(G.QColor(BLUE), 1.75, C.Qt.PenStyle.SolidLine, C.Qt.PenCapStyle.RoundCap, C.Qt.PenJoinStyle.RoundJoin))
     if signal:
         path = G.QPainterPath(C.QPointF(x+4, y+14))
         path.cubicTo(x+9, y+14, x+8, y+6, x+11, y+6)
@@ -114,9 +114,9 @@ def icon(p, x, y, signal=False):
 
 class Monitor(W.QWidget):
     def __init__(self, source, title):
-        super().__init__(None, C.Qt.Window | C.Qt.WindowDoesNotAcceptFocus)
-        self.setAttribute(C.Qt.WA_ShowWithoutActivating)
-        self.setFocusPolicy(C.Qt.NoFocus)
+        super().__init__(None, C.Qt.WindowType.Window | C.Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(C.Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setFocusPolicy(C.Qt.FocusPolicy.NoFocus)
         self.setWindowTitle(title)
         self.source = source
         self.setMinimumSize(420, 215)

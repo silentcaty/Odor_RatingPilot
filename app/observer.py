@@ -9,24 +9,20 @@ import os
 from pathlib import Path
 import time
 
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W, enable_high_dpi
 
+from displays import qt_display_keys, qt_screen_index
 from respiration_viewer import CsvTail
 from dashboard import Dashboard, SubjectWindow, input_label
-from monitor_ui import INK, MUTED, BLUE, TEAL, RED, AMBER
+from monitor_ui import ui_family, INK, MUTED, BLUE, TEAL, RED, AMBER
 from scope import SignalWindow
+from telemetry import RespirationProgress
 
 END_STATES = {"completed": "实验结束", "aborted": "实验中止", "error": "实验出错"}
 
 
 def prepare_fonts():
-    # Qt's Windows offscreen plugin may start with an empty font database.
-    if W.QApplication.platformName() == "offscreen" and not G.QFontDatabase().families():
-        fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-        for name in ("msyh.ttc", "msyh.ttf", "simhei.ttf"):
-            path = fonts / name
-            if path.is_file() and G.QFontDatabase.addApplicationFont(str(path)) >= 0:
-                break
+    W.QApplication.setFont(G.QFont(ui_family()))
 
 
 def timestamp(value):
@@ -46,8 +42,11 @@ def parse_event(row):
 
 class SessionFeed:
     """Poll append-only CSVs and snapshots. Never hold a snapshot open between ticks."""
+    recording = ("", MUTED)
+
     def __init__(self, folder, snapshot=False):
         self.folder = Path(folder)
+        self.progress = RespirationProgress()
         self.events = CsvTail(max_rows=4096, row_parser=parse_event)
         self.events.bind(self.folder / "events.csv")
         self.samples = CsvTail(max_rows=180000, read_chars=-1 if snapshot else 1024 * 1024)
@@ -89,6 +88,12 @@ class SessionFeed:
                 pass
             except (OSError, ValueError, KeyError, TypeError):
                 self.warning = "正在重读 " + name
+        # Read the full run's count even with no waveform or a frozen scope.
+        if self.live and not self.synthetic:
+            label, level = self.progress.poll(self.folder)
+            self.recording = label, {"ok": TEAL, "wait": AMBER, "error": RED}.get(level, MUTED)
+        else:
+            self.recording = "", MUTED
         for stream in (self.events, self.samples):
             if stream is self.samples and (not signal or self.synthetic):
                 continue
@@ -136,6 +141,8 @@ class SessionFeed:
         if self.synthetic:
             return "模拟呼吸 · 无真实采集", AMBER
         if not self.samples.rows:
+            if self.recording[0]:
+                return "暂无波形 · 仅事件时间线", MUTED
             message = "等待呼吸数据" if self.samples.handle else "未采集呼吸"
             return message + " · 仅事件时间线", MUTED
         if self.live.get("status") == "running" and self.current - self.samples.rows[-1][0] > 2:
@@ -215,6 +222,31 @@ def arrange(windows, available):
         window.move(available.left() + 12, available.top() + 8 + i * (height + 48))
 
 
+def restore_participant_focus(app, participant_pid):
+    """Cocoa can activate the observer *process* despite a non-key Qt window."""
+    if app.platformName() != "cocoa" or participant_pid != os.getppid():
+        return
+    import AppKit
+    native = AppKit.NSApplication.sharedApplication()
+    parent = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(participant_pid)
+    if parent is None:
+        return
+    # Activation may arrive after the event loop starts. Return focus only
+    # from this process, once at launch, never from another foreground app.
+    deadline = time.monotonic() + 2
+    timer = C.QTimer(app)
+
+    def check_focus():
+        if time.monotonic() >= deadline or parent.isTerminated():
+            timer.stop()
+        elif native.isActive():
+            timer.stop()
+            parent.activateWithOptions_(0)
+
+    timer.timeout.connect(check_focus)
+    timer.start(50)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="仅通过会话文件监看被试画面、呼吸和事件")
     origin = parser.add_mutually_exclusive_group(required=True)
@@ -222,6 +254,9 @@ def main(argv=None):
     origin.add_argument("--demo", action="store_true", help="独立模拟波形，不读写实验文件")
     parser.add_argument("--screen", type=int, default=0)
     parser.add_argument("--subject-screen", type=int, help="被试屏序号。与主试屏不同时可全屏监看")
+    parser.add_argument("--subject-display", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--observer-display", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--participant-pid", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--combined", action="store_true", help="导出合并监看界面截图")
     parser.add_argument("--view", action="store_true")
     parser.add_argument("--signal", action="store_true")
@@ -235,9 +270,7 @@ def main(argv=None):
         args.signal = True
     if args.snapshot:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    if W.QApplication.instance() is None:
-        W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling)
-        W.QApplication.setAttribute(C.Qt.AA_UseHighDpiPixmaps)
+    enable_high_dpi()
     app = W.QApplication.instance() or W.QApplication(["Observer"])
     prepare_fonts()
     source = DemoFeed() if args.demo else SessionFeed(args.folder, bool(args.snapshot))
@@ -264,14 +297,19 @@ def main(argv=None):
                     window.layout_tools()
                 else:
                     window.resize(760, 370)
-                image = G.QImage(window.size(), G.QImage.Format_RGB32)
+                image = G.QImage(window.size(), G.QImage.Format.Format_RGB32)
                 window.render(image)
                 if not image.save(str(args.snapshot / (name + ".png"))):
                     raise OSError("监看截图保存失败")
             return 0
         screens = app.screens()
-        if not 0 <= args.screen < len(screens):
-            parser.error("未找到指定的主试屏幕。")
+        keys = qt_display_keys(app)
+        try:
+            args.screen = qt_screen_index(keys, args.screen, args.observer_display)
+            if args.subject_screen is not None:
+                args.subject_screen = qt_screen_index(keys, args.subject_screen, args.subject_display)
+        except ValueError as exc:
+            parser.error(str(exc))
         if dashboard:
             dedicated = (args.subject_screen is not None
                          and 0 <= args.subject_screen < len(screens)
@@ -291,7 +329,8 @@ def main(argv=None):
         timer = C.QTimer()
         timer.timeout.connect(refresh)
         timer.start(150)
-        return app.exec_()
+        restore_participant_focus(app, args.participant_pid)
+        return app.exec()
     finally:
         for widget in windows.values():
             widget.close()

@@ -57,8 +57,12 @@ class OdorRatingsPage:
             previous = len(frames)
             try:
                 image = win.getMovieFrame(buffer="back")
+                # Retina captures contain backing pixels, but PsychoPy draws
+                # ImageStim's "pix" in logical points. Keep the full texture
+                # and fit it to the client area so the first frame is not cropped.
+                size = tuple(win.clientSize) if getattr(win, "useRetina", False) else image.size
                 texture = self.ui.visual.ImageStim(
-                    win, image=image, units="pix", size=image.size,
+                    win, image=image, units="pix", size=size,
                     interpolate=False, autoLog=False)
                 texture.draw()  # Pay the first texture upload cost here.
                 self._first_size = tuple(image.size)

@@ -1,5 +1,5 @@
 """Participant feedback and the single, non-activating operator display."""
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W
 from monitor_ui import (Monitor, text, dot, badge, rounded, icon, face, phase_tone,
                         INK, MUTED, LINE, BLUE, TEAL, RATING, PAPER)
 from protocol import ODOR_QUESTIONS, MEMORY_KINDS, MEMORY_QUESTIONS, IRRITATION_QUESTION
@@ -87,7 +87,7 @@ def preview_layout(width, height, size):
     area = C.QRect(margin, 48, width-2*margin-gap-min_feedback, room)
     if size.isEmpty():
         size = C.QSize(16, 9)
-    target = C.QRect(C.QPoint(), size.scaled(area.size(), C.Qt.KeepAspectRatio))
+    target = C.QRect(C.QPoint(), size.scaled(area.size(), C.Qt.AspectRatioMode.KeepAspectRatio))
     # In a very wide, short pane, cap the log width and center the preview in
     # its own neutral background. Never stretch or crop a participant screen.
     used = max(target.width(), int(width*.44))
@@ -123,9 +123,15 @@ class SubjectWindow(Monitor):
         text(p, 49, 0, min(right-52, 160), 47, progress, INK, 15, True)
         status, shade = source.status()
         if right > 335:
-            space = min(280, max(120, right//3))
-            dot(p, right-space, 24, shade)
-            text(p, right-space+10, 0, space-16, 47, status, shade, 13, True)
+            # In the combined dashboard the scope already shows the count.
+            recording, color = getattr(source, "recording", ("", MUTED))
+            show_recording = recording and self.isWindow()
+            space = min(280, max(192 if show_recording else 120, right//3))
+            height = 25 if show_recording else 47
+            dot(p, right-space, height//2+1, shade)
+            text(p, right-space+10, 0, space-16, height, status, shade, 13, True)
+            if show_recording:
+                text(p, right-space+10, 23, space-16, 20, "呼吸" + recording, color, 12, True)
             if right-space > 295:
                 badge(p, C.QRect(210, 12, min(right-space-224, 175), 24),
                       phase.get("label", "等待阶段记录"), phase_tone(key))
@@ -133,13 +139,13 @@ class SubjectWindow(Monitor):
         rounded(p, area, "#ECECF0", 8)
         if source.image.isNull():
             text(p, area.x(), area.y(), area.width(), area.height(),
-                 "等待被试画面", MUTED, 14, False, C.Qt.AlignCenter)
+                 "等待被试画面", MUTED, 14, False, C.Qt.AlignmentFlag.AlignCenter)
         else:
             p.save()
             path = G.QPainterPath()
             path.addRoundedRect(C.QRectF(dest), 7, 7)
             p.setClipPath(path)
-            p.setRenderHint(G.QPainter.SmoothPixmapTransform)
+            p.setRenderHint(G.QPainter.RenderHint.SmoothPixmapTransform)
             p.drawImage(dest, source.image)
             p.restore()
             if source.live.get("status") == "running" and source.age("live.json") > 3:
@@ -161,7 +167,7 @@ class SubjectWindow(Monitor):
             rounded(p, C.QRect(x, y, sw, sh), PAPER, 9)
             head = 40 if sh >= 230 else 28
             text(p, x+12, y, sw-68, head, "练习评分" if practice else "本次评分", INK, 14, True)
-            text(p, x+sw-60, y, 48, head, f"{len(choices)} / 4", BLUE, 13, True, C.Qt.AlignRight)
+            text(p, x+sw-60, y, 48, head, f"{len(choices)} / 4", BLUE, 13, True, C.Qt.AlignmentFlag.AlignRight)
             spacing = (sh-head-4)/4
             big = spacing >= 52
             for i, name in enumerate(DIMENSIONS):
@@ -207,14 +213,14 @@ class SubjectWindow(Monitor):
                  BLUE if i == 0 else INK, size, i == 0)
             text(p, x+12 if separate else x+w-78, top+22 if separate else top, 68,
                  17 if separate else row_h, f'{action["session_s"]:.3f} s', MUTED, 11,
-                 False, C.Qt.AlignLeft if separate else C.Qt.AlignRight)
+                 False, C.Qt.AlignmentFlag.AlignLeft if separate else C.Qt.AlignmentFlag.AlignRight)
 
 class _Grip(W.QSplitterHandle):
     def __init__(self, owner):
-        super().__init__(C.Qt.Vertical, owner)
+        super().__init__(C.Qt.Orientation.Vertical, owner)
         self.setToolTip("上下拖动调整高度，双击恢复自动布局")
         self.setAccessibleName("调整被试画面与波形高度")
-        self.setFocusPolicy(C.Qt.NoFocus)
+        self.setFocusPolicy(C.Qt.FocusPolicy.NoFocus)
 
     def paintEvent(self, event):
         p = G.QPainter(self)
@@ -230,10 +236,10 @@ class _Grip(W.QSplitterHandle):
 
 class _Split(W.QSplitter):
     def __init__(self, parent):
-        super().__init__(C.Qt.Vertical, parent)
+        super().__init__(C.Qt.Orientation.Vertical, parent)
         self.setChildrenCollapsible(False)
         self.setHandleWidth(12)
-        self.setFocusPolicy(C.Qt.NoFocus)
+        self.setFocusPolicy(C.Qt.FocusPolicy.NoFocus)
         self.manual = False
         self.splitterMoved.connect(self._adjusted)
 
@@ -269,7 +275,7 @@ class Dashboard(Monitor):
         self.split = _Split(self)
         layout.addWidget(self.split)
         for part in (subject, signal):
-            part.setParent(self.split, C.Qt.Widget)
+            part.setParent(self.split, C.Qt.WindowType.Widget)
             self.split.addWidget(part)
             part.show()
         for i in (0, 1):
@@ -296,15 +302,15 @@ class Dashboard(Monitor):
         btn = W.QToolButton(self.tools)
         btn.setText(title)
         btn.setFont(face(13))
-        btn.setCursor(C.Qt.PointingHandCursor)
+        btn.setCursor(C.Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tip)
-        btn.setFocusPolicy(C.Qt.NoFocus)
+        btn.setFocusPolicy(C.Qt.FocusPolicy.NoFocus)
         btn.clicked.connect(action)
         self.tools.layout().addWidget(btn)
         return btn
 
     def eventFilter(self, watched, event):
-        if watched is self.subject and event.type() == C.QEvent.Resize:
+        if watched is self.subject and event.type() == C.QEvent.Type.Resize:
             self.layout_tools()
         return super().eventFilter(watched, event)
 

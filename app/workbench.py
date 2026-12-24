@@ -7,14 +7,16 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W, MACOS, enable_high_dpi
 
+from displays import qt_display_keys
 from editor import Choice, MaterialEditor, button, confirm, row
 from hardware import STARTUP_FAILURE_PREFIX, check_channel
 from profiles import CHANNELS, DEFAULT_CONFIG, ROOT, connection_summary, layout as box_layout, ROLES
 from protocol import load_protocol, number, trial_order, unmapped_channels
 from record_browser import RecordBrowser
 from settings import NUMERIC_FIELDS, write_defaults
+from telemetry import RESPIRATION_FOLDER_PREFIX, RespirationProgress
 from theme import STYLE, CheckBox, CountBox, icon, label, separator, setup_theme
 
 
@@ -26,7 +28,7 @@ def choice(*items):
 
 def scrollable(widget):
     area = W.QScrollArea()
-    area.setFrameShape(W.QFrame.NoFrame)
+    area.setFrameShape(W.QFrame.Shape.NoFrame)
     area.setWidgetResizable(True)
     area.setWidget(widget)
     area.viewport().setAutoFillBackground(False)
@@ -37,6 +39,96 @@ class StatusLine(W.QLabel):
     def setText(self, text):
         super().setText(text)
         self.setVisible(bool(text))
+
+
+class RespirationIndicator(C.QObject):
+    """A session-scoped status item: no window or focus change on the participant display."""
+    def __init__(self, console):
+        super().__init__(console)
+        self.console = console
+        self.progress = RespirationProgress()
+        self.last_level = None
+        self.folder = None
+        self.pending = ""
+        self.bar = self.item = self.tray = None
+        self.timer = C.QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        if W.QApplication.platformName() == "cocoa":
+            try:
+                import AppKit
+                self.bar = AppKit.NSStatusBar.systemStatusBar()
+                self.item = self.bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+                self.item.button().setToolTip_("本批呼吸采集状态和累计有效采样点数")
+            except Exception as exc:
+                self.remove_item()
+                console.log.appendPlainText(f"菜单栏提示不可用，呼吸采集设置不变。{exc}")
+        elif sys.platform == "win32" and W.QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = W.QSystemTrayIcon(console)
+            self.tray.setIcon(icon("signal", "#007AFF"))
+            self.tray.show()
+        self.show_text("准备采集")
+
+    def remove_item(self):
+        if self.item is not None:
+            try:
+                self.bar.removeStatusItem_(self.item)
+            except Exception as exc:
+                self.console.log.appendPlainText(f"移除菜单栏提示失败。{exc}")
+            self.item = None
+
+    @staticmethod
+    def terminal(text):
+        try:
+            if sys.stdout and sys.stdout.isatty():
+                print(text, end="", flush=True)
+        except (OSError, ValueError):
+            pass  # Closing the launch terminal must not affect the experiment.
+
+    def read_output(self, chunk):
+        if self.folder is not None:
+            return
+        # QProcess may split the UTF-8 path across several readyRead callbacks.
+        *lines, self.pending = (self.pending + chunk).split("\n")
+        for line in lines:
+            if line.startswith(RESPIRATION_FOLDER_PREFIX):
+                self.folder = Path(line[len(RESPIRATION_FOLDER_PREFIX):].rstrip("\r"))
+                self.refresh()
+                self.timer.start(500)
+                break
+
+    def show_text(self, text):
+        message = "呼吸 " + text
+        self.console.status.setText(message)
+        if self.item is not None:
+            try:
+                self.item.button().setTitle_(message)
+            except Exception as exc:
+                self.remove_item()
+                self.console.log.appendPlainText(f"菜单栏提示不可用，呼吸采集设置不变。{exc}")
+        if self.tray is not None:
+            self.tray.setToolTip(message)
+        self.terminal("\r" + message.ljust(36))
+
+    def refresh(self):
+        text, level = self.progress.poll(self.folder)
+        self.show_text(text or "等待状态")
+        if self.tray is not None and level != self.last_level:
+            self.last_level = level
+            color = {"error": "#DC2626", "ok": "#008578"}.get(self.last_level, "#D97706")
+            self.tray.setIcon(icon("signal", color))
+
+    def finish(self):
+        self.timer.stop()
+        if self.tray is not None:
+            self.tray.hide()
+            self.tray.deleteLater()
+            self.tray = None
+        if self.folder is not None:
+            self.refresh()
+        self.remove_item()
+        self.terminal("\n")
+        self.deleteLater()
+        return self.progress.count
 
 
 def card():
@@ -66,8 +158,8 @@ def disclosure(title, content, subtitle=""):
     toggle.setIconSize(C.QSize(15, 15))
     toggle.setIcon(icon("forward", "#77777e"))
     info = label(subtitle)
-    info.setAlignment(C.Qt.AlignRight | C.Qt.AlignVCenter)
-    info.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+    info.setAlignment(C.Qt.AlignmentFlag.AlignRight | C.Qt.AlignmentFlag.AlignVCenter)
+    info.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
     line = row(toggle, info)
     line.setStretch(1, 1)
     layout.addLayout(line)
@@ -166,7 +258,7 @@ class Workbench(W.QMainWindow):
         self.status = StatusLine()
         self.status.setWordWrap(True)
         self.status.setObjectName("status")
-        self.status.setTextFormat(C.Qt.PlainText)
+        self.status.setTextFormat(C.Qt.TextFormat.PlainText)
         self.stop_folder = None
         self.stop = button("停止检查并关阀", self.stop_check, "real")
         self.stop.hide()
@@ -174,6 +266,7 @@ class Workbench(W.QMainWindow):
         footer.setStretch(0, 1)
         content.addLayout(footer)
         self.process = None
+        self.respiration_indicator = None
         self.running_batch = False
         self.editor.changed.connect(self.profile_changed)
         self.tabs.currentChanged.connect(self.refresh)
@@ -220,7 +313,7 @@ class Workbench(W.QMainWindow):
             W.QMessageBox.warning(self, "无法打开数据目录", str(exc))
             return
         dialog = RecordBrowser(folder, self)
-        dialog.exec_()
+        dialog.exec()
         dialog.deleteLater()
 
     def make_run_page(self):
@@ -265,7 +358,7 @@ class Workbench(W.QMainWindow):
         self.fullscreen.setChecked(cfg["fullscreen"])
         self.record = CheckBox("同步采集呼吸信号")
         self.port = W.QLineEdit(cfg["port"] or "")
-        self.port.setPlaceholderText("留空自动查找，或填写 COM 口")
+        self.port.setPlaceholderText("留空自动查找，或填写 /dev/cu.*" if MACOS else "留空自动查找，或填写 COM 口")
         self.hardware_checked = CheckBox("已核对瓶位、通道、空气管路和鼻端实测延迟")
         self.hardware_checked.setToolTip("也可以在开始真实实验时一次确认接管和延迟。")
 
@@ -302,12 +395,13 @@ class Workbench(W.QMainWindow):
         self.view = CheckBox("被试画面与按键")
         self.signal = CheckBox("呼吸波形与阶段标记")
         self.subject_screen, self.observer_screen = Choice(), Choice()
+        screen_keys = qt_display_keys(W.QApplication)
         for i, screen in enumerate(W.QApplication.screens()):
             size = screen.geometry()
-            name = screen.name()
-            display = f"{i+1}  {name.rsplit(chr(92), 1)[-1]}  {size.width()} × {size.height()}"
+            name = screen.name().rsplit(chr(92), 1)[-1] or '显示器'
+            display = f"{i+1}  {name}  {size.width()} × {size.height()}"
             for combo in (self.subject_screen, self.observer_screen):
-                combo.addItem(display, name)
+                combo.addItem(display, screen_keys[i])
         if self.subject_screen.count() > 1:
             self.subject_screen.setCurrentIndex(1)
         watch, body = card()
@@ -343,7 +437,7 @@ class Workbench(W.QMainWindow):
             field.setTextMargins(0, 0, 34, 0)
             field.setMinimumWidth(74)
             unit = label("毫秒" if key == "delay_ms" else "秒")
-            unit.setAttribute(C.Qt.WA_TransparentForMouseEvents)
+            unit.setAttribute(C.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             suffix = W.QHBoxLayout(field)
             suffix.setContentsMargins(0, 0, 11, 0)
             suffix.addStretch(1)
@@ -425,7 +519,7 @@ class Workbench(W.QMainWindow):
             body.addLayout(item)
         layout.addWidget(watch)
         self.device_port = W.QLineEdit(self.port.text())
-        self.device_port.setPlaceholderText("自动查找")
+        self.device_port.setPlaceholderText(self.port.placeholderText())
         self.device_port.textChanged.connect(self.port.setText)
         self.port.textChanged.connect(self.device_port.setText)
         self.channel = choice("全部 CH1–12", *(f"CH{ch}" for ch in CHANNELS))
@@ -532,7 +626,7 @@ class Workbench(W.QMainWindow):
         table = W.QTableWidget(12, 6)
         table.setHorizontalHeaderLabels(["味源盒", "瓶号", "用途", "序号", "名称", "浓度"])
         table.setVerticalHeaderLabels([f"CH{i}" for i in CHANNELS])
-        table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+        table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setAlternatingRowColors(True)
         for i, item in enumerate(box_layout(profile, name)):
             cells = (item["box_name"], item["bottle_id"], ROLES.get(item["role"], "空瓶"), item["material_number"],
@@ -543,7 +637,7 @@ class Workbench(W.QMainWindow):
         table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(table)
         layout.addWidget(button("关闭", dialog.accept))
-        dialog.exec_()
+        dialog.exec()
 
     def mode_changed(self):
         real = self.mode.currentIndex() == 1
@@ -551,11 +645,11 @@ class Workbench(W.QMainWindow):
         self.record.setVisible(real)
         self.run_notice.setText("本次将控制仪器" if real else "演示模式不会连接仪器")
         if real:
-            # Opting into an illustrative trace must never opt into sensor recording.
+            # Showing a demo trace never opts the operator into a real monitor.
             self.signal.setChecked(False)
-        for field in (self.record, self.hardware_checked):
-            field.setChecked(False)
-            field.setEnabled(real)
+        self.record.setChecked(real)
+        self.hardware_checked.setChecked(False)
+        self.hardware_checked.setEnabled(real)
         if real:
             self.fullscreen.setChecked(True)
         self.monitor_changed()
@@ -581,6 +675,9 @@ class Workbench(W.QMainWindow):
             hint = ("单屏监看使用窗口模式。" if same else
                     "双屏同时监看时，画面与波形上下分区，铺满主试屏。")
             hint += "监看波形会自动开启采集，关闭监看不影响记录。" if real else "演示波形为模拟信号。"
+        if real:
+            hint += ("采集时，Mac 菜单栏显示呼吸状态和有效采样点数。" if MACOS else
+                     "采集时，鼠标悬停在任务栏通知区域的呼吸图标上可查看有效点数。")
         self.monitor_hint.setText(hint)
         self.describe_settings()
 
@@ -645,7 +742,7 @@ class Workbench(W.QMainWindow):
         display.setPlainText("\n".join(lines))
         layout.addWidget(display)
         layout.addWidget(button("关闭", dialog.accept))
-        dialog.exec_()
+        dialog.exec()
 
     def task_name(self):
         return ("dimensions", "memory")[self.task.currentIndex()]
@@ -661,9 +758,9 @@ class Workbench(W.QMainWindow):
             args = [self.task_name(), "--config", str(self.config), "--profile", cfg["active_profile"], "--batch="+cfg["batch"],
                     "--participant=" + subject, "--room", self.room.currentText(),
                     "--practice" if self.practice.isChecked() else "--no-practice"]
-            screens = [s.name() for s in W.QApplication.screens()]
-            if len(screens) > 1 and (not all(screens) or len(set(screens)) != len(screens)):
-                raise ValueError("无法区分显示器。请检查 Windows 扩展显示设置并重新打开程序。")
+            screens = qt_display_keys(W.QApplication)
+            if None in screens or (len(screens) > 1 and (not all(screens) or len(set(screens)) != len(screens))):
+                raise ValueError("无法区分显示器。请检查系统扩展显示和缩放设置，重新打开程序。")
             for combo in (self.subject_screen, self.observer_screen):
                 index = combo.currentIndex()
                 if not 0 <= index < len(screens) or screens[index] != combo.currentData():
@@ -673,7 +770,8 @@ class Workbench(W.QMainWindow):
             if self.view.isChecked() or self.signal.isChecked():
                 if cfg["fullscreen"] and self.subject_screen.currentIndex() == self.observer_screen.currentIndex():
                     raise ValueError("全屏监看需要两块不同的扩展屏幕。可关闭监看只采集呼吸。")
-                args += ["--observer-screen", str(self.observer_screen.currentIndex())]
+                args += ["--observer-screen", str(self.observer_screen.currentIndex()),
+                         "--observer-display=" + self.observer_screen.currentData()]
                 if self.view.isChecked():
                     args.append("--view")
                 if self.signal.isChecked():
@@ -706,8 +804,7 @@ class Workbench(W.QMainWindow):
                     self.clear_hardware_check()
                     raise
                 args += ["--execute", "--confirm-mapping", "--confirm-delay"]
-                if self.record.isChecked():
-                    args.append("--record-respiration")
+                args.append("--record-respiration" if self.record.isChecked() else "--no-record-respiration")
             else:
                 args.append("--simulate")
             write_defaults(self.config, cfg)
@@ -767,32 +864,53 @@ class Workbench(W.QMainWindow):
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.process = process = C.QProcess(self)
         process.setWorkingDirectory(str(ROOT))
-        process.setProcessChannelMode(C.QProcess.MergedChannels)
+        process.setProcessChannelMode(C.QProcess.ProcessChannelMode.MergedChannels)
         process.readyReadStandardOutput.connect(self.read_output)
         process.finished.connect(self.finished)
         process.errorOccurred.connect(self.process_error)
         self.tabs.setEnabled(False)
         self.sidebar.setEnabled(False)
         self.running_batch = experiment
+        if MACOS:
+            W.QApplication.instance().installEventFilter(self)
         self.status.setText("任务运行中，请等待结束。")
         if experiment:
+            if "--execute" in args and "--record-respiration" in args:
+                self.respiration_indicator = RespirationIndicator(self)
             self.hide()
         process.start(sys.executable, ["-X", "utf8", "-u", "-B", str(ROOT / "run.py"), *args])
+
+    def eventFilter(self, target, event):
+        # macOS can send Quit from the Dock even while the console is hidden.
+        # Let the child finish closing valves and saving before exiting Qt.
+        if (MACOS and event.type() == C.QEvent.Type.Quit and target is W.QApplication.instance()
+                and self.process is not None):
+            event.ignore()
+            return True
+        return super().eventFilter(target, event)
 
     def read_output(self):
         data = bytes(self.process.readAllStandardOutput())
         if data:
-            self.log.moveCursor(G.QTextCursor.End)
-            self.log.insertPlainText(self.decoder.decode(data))
+            chunk = self.decoder.decode(data)
+            self.log.moveCursor(G.QTextCursor.MoveOperation.End)
+            self.log.insertPlainText(chunk)
             self.log.ensureCursorVisible()
+            if self.respiration_indicator is not None:
+                self.respiration_indicator.read_output(chunk)
 
     def process_error(self, error):
-        if error == C.QProcess.FailedToStart:
+        if error == C.QProcess.ProcessError.FailedToStart:
             self.log.appendPlainText(self.process.errorString())
             self.finished(1)
 
     def finished(self, code):
+        W.QApplication.instance().removeEventFilter(self)
         self.read_output()
+        samples = None
+        if self.respiration_indicator is not None:
+            samples = self.respiration_indicator.finish()
+            self.respiration_indicator = None
         self.stop.hide()
         if self.stop_folder:
             self.stop_folder.cleanup()
@@ -831,6 +949,8 @@ class Workbench(W.QMainWindow):
                 self.status.setText(result)
             if "数据目录：" in log:
                 self.status.setText("数据目录：" + log.rsplit("数据目录：", 1)[1].splitlines()[0])
+            if samples is not None:
+                self.status.setText(f"本批呼吸有效采样点 {samples:,}    " + self.status.text())
             if warnings:
                 W.QMessageBox.warning(self, "请核对本次运行", "\n".join(warnings + [self.status.text()]))
             if self.running_batch and "本批已完成并退出控制。" in log:
@@ -875,8 +995,7 @@ class Workbench(W.QMainWindow):
 
 
 def main():
-    W.QApplication.setAttribute(C.Qt.AA_EnableHighDpiScaling)
-    W.QApplication.setAttribute(C.Qt.AA_UseHighDpiPixmaps)
+    enable_high_dpi()
     app = W.QApplication(sys.argv)
     setup_theme(app)
     try:
@@ -887,4 +1006,4 @@ def main():
         W.QMessageBox.critical(None, "控制台启动失败", f"请运行环境检查，并核对 config 文件夹。\n{exc}")
         return 1
     window.show()
-    return app.exec_()
+    return app.exec()

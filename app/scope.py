@@ -5,7 +5,7 @@ from bisect import bisect_right
 import math
 import re
 
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W, event_point
 
 from monitor_ui import (Monitor, INK, MUTED, PAPER, LINE, BLUE, RED, AMBER, TEAL,
                         TRACES, NEUTRAL, AIR, ODOR, WHITE, GREEN, YELLOW, RATING, FAIL,
@@ -28,8 +28,8 @@ PHASE_LABELS = {
     "memory_reexperiencing": ("重新体验", "体验"), "memory_emotional_intensity": ("情绪强度", "强度"),
     "rest": ("休息",), "end": ("完成",)
 }
-CENTER = C.Qt.AlignCenter
-RIGHT = C.Qt.AlignRight
+CENTER = C.Qt.AlignmentFlag.AlignCenter
+RIGHT = C.Qt.AlignmentFlag.AlignRight
 
 
 def number(value, limits):
@@ -48,7 +48,7 @@ def reading(p, x, y, width, height, label, color=MUTED, size=10, bold=False, ali
         size -= 1
     metrics = G.QFontMetrics(face(size, bold))
     if metrics.horizontalAdvance(label) > width:
-        label = metrics.elidedText(label, C.Qt.ElideMiddle, width)
+        label = metrics.elidedText(label, C.Qt.TextElideMode.ElideMiddle, width)
     text(p, x, y, width, height, label, color, size, bold, align)
 
 
@@ -109,10 +109,10 @@ class EventDelegate(W.QStyledItemDelegate):
         return C.QSize(180, 33)
 
     def paint(self, p, option, index):
-        event = index.data(C.Qt.UserRole)
+        event = index.data(C.Qt.ItemDataRole.UserRole)
         r = option.rect
         tone = style_of(event)[0]
-        active = option.state & (W.QStyle.State_Selected | W.QStyle.State_MouseOver)
+        active = option.state & (W.QStyle.StateFlag.State_Selected | W.QStyle.StateFlag.State_MouseOver)
         p.fillRect(r, G.QColor(tone.wash if active else "#FFFFFF"))
         p.fillRect(r.left()+4, r.top()+8, 3, 17, G.QColor(tone.line))
         text(p, r.left()+11, r.top(), 69, r.height(), f'{event["session_s"]:.4f}', MUTED, 11)
@@ -165,10 +165,10 @@ class SignalWindow(Monitor):
                 self.button("+", "放大该路波形", lambda checked=False, c=i: self.zoom(c, 1/1.4), True)))
         self.log = W.QListWidget(self)
         self.log.setItemDelegate(EventDelegate(self.log))
-        self.log.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
-        self.log.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
-        self.log.setSelectionMode(W.QAbstractItemView.SingleSelection)
-        self.log.setFocusPolicy(C.Qt.NoFocus)
+        self.log.setHorizontalScrollBarPolicy(C.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.log.setVerticalScrollMode(W.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.log.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
+        self.log.setFocusPolicy(C.Qt.FocusPolicy.NoFocus)
         self.log.itemClicked.connect(self.locate)
         self.log.hide()
         self.layout_controls()
@@ -179,8 +179,8 @@ class SignalWindow(Monitor):
         btn.setAccessibleName(tip)
         btn.setToolTip(tip)
         btn.setCheckable(toggle)
-        btn.setFocusPolicy(C.Qt.NoFocus)
-        btn.setCursor(C.Qt.PointingHandCursor)
+        btn.setFocusPolicy(C.Qt.FocusPolicy.NoFocus)
+        btn.setCursor(C.Qt.CursorShape.PointingHandCursor)
         if small:
             btn.setProperty("role", "small")
         btn.setFont(face((14 if small else 17) if label in ("−", "+") else (11 if small else 12), True))
@@ -233,7 +233,7 @@ class SignalWindow(Monitor):
     def locate(self, item):
         if self.frozen is None:
             self.freeze()
-        self.selected_event = item.data(C.Qt.UserRole)
+        self.selected_event = item.data(C.Qt.ItemDataRole.UserRole)
         self.selected_time = self.selected_event["session_s"]
         self.cursor = None
         if self.overlay:
@@ -317,7 +317,7 @@ class SignalWindow(Monitor):
         return f"输入 {index+1}    读数 {value}\n上限 {high}\n下限 {low}"
 
     def event(self, event):
-        if event.type() == C.QEvent.ToolTip and event.x() < self.left:
+        if event.type() == C.QEvent.Type.ToolTip and event.x() < self.left:
             channel = self.channel_at(event.y())
             if channel is not None:
                 W.QToolTip.showText(event.globalPos(), self.axis_tip(channel), self)
@@ -325,7 +325,8 @@ class SignalWindow(Monitor):
         return super().event(event)
 
     def wheelEvent(self, event):
-        x, y = event.x(), event.y()
+        pos = event_point(event)
+        x, y = pos.x(), pos.y()
         delta = event.angleDelta().y()
         if not delta:
             return
@@ -337,9 +338,10 @@ class SignalWindow(Monitor):
         event.accept()
 
     def mousePressEvent(self, event):
-        if event.button() != C.Qt.LeftButton:
+        if event.button() != C.Qt.MouseButton.LeftButton:
             return
-        x, y = event.x(), event.y()
+        pos = event_point(event)
+        x, y = pos.x(), pos.y()
         channel = self.channel_at(y)
         if self.left <= x <= self.right and self.bar < y <= self.bottom+20:
             self.drag = ("time", x, self._start)
@@ -347,17 +349,18 @@ class SignalWindow(Monitor):
             self.drag = ("signal", y, channel, self.ranges[channel])
 
     def mouseReleaseEvent(self, event):
-        if self.drag and self.drag[0] == "time" and abs(self.drag[1]-event.x()) < 3:
+        if self.drag and self.drag[0] == "time" and abs(self.drag[1]-event_point(event).x()) < 3:
             if self.frozen is None:
                 self.freeze()
             self.clear_selection()
-            self.selected_time = self.time_at(event.x())
+            self.selected_time = self.time_at(event_point(event).x())
             self.cursor = None
             self.update()
         self.drag = None
 
     def mouseMoveEvent(self, event):
-        x, y = event.x(), event.y()
+        pos = event_point(event)
+        x, y = pos.x(), pos.y()
         if self.drag:
             if self.drag[0] == "time":
                 _, initial, first = self.drag
@@ -370,8 +373,9 @@ class SignalWindow(Monitor):
                 offset = (y-initial)*(high-low)/(self._bands[c+1]-self._bands[c])
                 self.set_limits(c, low+offset, high+offset)
         self.cursor = x if self.left <= x <= self.right and self.bar <= y <= self.bottom+20 else None
-        self.setCursor(C.Qt.CrossCursor if self.cursor is not None else
-                       C.Qt.SizeVerCursor if x < self.left and self.channel_at(y) is not None else C.Qt.ArrowCursor)
+        shape = C.Qt.CursorShape
+        self.setCursor(shape.CrossCursor if self.cursor is not None else
+                       shape.SizeVerCursor if x < self.left and self.channel_at(y) is not None else shape.ArrowCursor)
         self.update()
 
     def leaveEvent(self, event):
@@ -428,11 +432,11 @@ class SignalWindow(Monitor):
         self.log.clear()
         for row in reversed(self._visible):
             item = W.QListWidgetItem()
-            item.setData(C.Qt.UserRole, row)
+            item.setData(C.Qt.ItemDataRole.UserRole, row)
             desc = f'{row["session_s"]:.6f} s   {row["label"]}'
             if row.get("trial"):
                 desc += f'    试次 {row["trial"]}'
-            item.setData(C.Qt.AccessibleTextRole, desc)
+            item.setData(C.Qt.ItemDataRole.AccessibleTextRole, desc)
             item.setToolTip(desc)
             self.log.addItem(item)
             if row == self.selected_event:
@@ -447,8 +451,14 @@ class SignalWindow(Monitor):
             left = 124
         else:
             left = 45
+        recording, color = getattr(self.source, "recording", ("", MUTED))
         if self.source.synthetic:
             badge(p, C.QRect(left, (self.bar-22)//2, 92, 22), "模拟 · 未采集", RATING)
+        elif recording:
+            width = min(195, w-267-left-(52 if w > 675 else 0))
+            reading(p, left, 0, width, self.bar//2+2, recording, color, 13, True, C.Qt.AlignmentFlag.AlignLeft)
+            reading(p, left, self.bar//2, width, self.bar//2-1, label,
+                    RED if tone == RED else MUTED, 11, False, C.Qt.AlignmentFlag.AlignLeft)
         elif tone == RED:
             text(p, left, 0, w-267-left, self.bar, label, RED, 12, True)
         else:
@@ -517,7 +527,7 @@ class SignalWindow(Monitor):
             for x, tone in guides(rows, self._start, self.x_at):
                 color = G.QColor(tone.line)
                 color.setAlpha(190 if tone in (YELLOW, GREEN) else 110)
-                p.setPen(G.QPen(color, 1, C.Qt.SolidLine if not lane else C.Qt.DashLine))
+                p.setPen(G.QPen(color, 1, C.Qt.PenStyle.SolidLine if not lane else C.Qt.PenStyle.DashLine))
                 p.drawLine(x, self.top, x, self.bottom-1)
                 if lane:
                     p.fillRect(x, y+2, 1, height-3, G.QColor(tone.line))
@@ -536,7 +546,7 @@ class SignalWindow(Monitor):
         for i, trace in enumerate(TRACES):
             y, end = self._bands[i:i+2]
             mid = (y+end)//2
-            p.setPen(G.QPen(G.QColor("#D4DDED"), 1, C.Qt.DotLine))
+            p.setPen(G.QPen(G.QColor("#D4DDED"), 1, C.Qt.PenStyle.DotLine))
             p.drawLine(self.left, mid, self.right, mid)
             top = y+max(2, (end-y-52)//3)
             off = 8 if self.left == 118 else 12
@@ -563,8 +573,9 @@ class SignalWindow(Monitor):
             top, bottom = self._bands[i:i+2]
             p.save()
             p.setClipRect(self.left, top+1, self.span+1, bottom-top-1)
-            p.setRenderHint(G.QPainter.Antialiasing)
-            p.setPen(G.QPen(G.QColor(color), 1.55, C.Qt.SolidLine, C.Qt.RoundCap, C.Qt.RoundJoin))
+            p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+            p.setPen(G.QPen(G.QColor(color), 1.55, C.Qt.PenStyle.SolidLine,
+                            C.Qt.PenCapStyle.RoundCap, C.Qt.PenJoinStyle.RoundJoin))
             lo, hi = self.ranges[i]
             scale = (bottom-top-2)/(hi-lo)
             step = self.span/self.seconds
@@ -607,7 +618,7 @@ class SignalWindow(Monitor):
                 stamp = nearest["session_s"]
         x = self.x_at(stamp)
         if inspecting:
-            p.setPen(G.QPen(G.QColor("#435A7B"), 1, C.Qt.DotLine))
+            p.setPen(G.QPen(G.QColor("#435A7B"), 1, C.Qt.PenStyle.DotLine))
             p.drawLine(x, self.top, x, self.bottom)
             badge(p, C.QRect(max(self.left-10, min(x-44, self.right-85)), self.bottom+1, 88, 20),
                   f"{stamp:.4f} s", RATING)
@@ -626,7 +637,7 @@ class SignalWindow(Monitor):
             if bottom-top >= 57:
                 value = number(sample[i+1], self.ranges[i]) if sample is not None else "–"
                 y = top + max(2, (bottom-top-52)//3) + 17
-                reading(p, 8 if self.left == 118 else 12, y, 68, 17, value, INK, 12, True, C.Qt.AlignLeft)
+                reading(p, 8 if self.left == 118 else 12, y, 68, 17, value, INK, 12, True, C.Qt.AlignmentFlag.AlignLeft)
             if sample is not None:
                 v = self.map_value(i, sample[i+1])
                 if top+3 <= v <= bottom-3:

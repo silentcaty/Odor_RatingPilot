@@ -54,7 +54,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(len(self.browser.filtered), 1)
         with patch("record_browser.RatingAnalysis") as view:
             self.browser.analyze.click()
-            view.return_value.exec_.assert_called_once()
+            view.return_value.exec.assert_called_once()
             records, version, demo, root, parent = view.call_args.args
         self.assertEqual((len(records), version, demo, root, parent), (3, "v1", False, self.root, self.browser))
         self.browser.category.setCurrentIndex(1)

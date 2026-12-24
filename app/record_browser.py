@@ -3,7 +3,7 @@ from collections import Counter
 from html import escape
 from pathlib import Path
 
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W
 
 from editor import Choice, button, row
 from rating_analysis import RatingAnalysis
@@ -15,21 +15,21 @@ def _table(titles, widths):
     table = W.QTableWidget(0, len(titles))
     table.setHorizontalHeaderLabels(titles)
     table.setAlternatingRowColors(True)
-    table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
-    table.setSelectionMode(W.QAbstractItemView.SingleSelection)
-    table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+    table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
+    table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
     table.setShowGrid(False)
     table.setWordWrap(False)
     table.setStyleSheet("QTableWidget::item { padding: 0 5px; } "
                         "QTableWidget::item:focus { padding: 0 4px; }")
-    table.horizontalHeader().setDefaultAlignment(C.Qt.AlignLeft | C.Qt.AlignVCenter)
+    table.horizontalHeader().setDefaultAlignment(C.Qt.AlignmentFlag.AlignLeft | C.Qt.AlignmentFlag.AlignVCenter)
     table.verticalHeader().hide()
     table.verticalHeader().setDefaultSectionSize(36)
     for column, width in enumerate(widths):
         if width:
             table.setColumnWidth(column, width)
         else:
-            table.horizontalHeader().setSectionResizeMode(column, W.QHeaderView.Stretch)
+            table.horizontalHeader().setSectionResizeMode(column, W.QHeaderView.ResizeMode.Stretch)
     return table
 
 
@@ -45,8 +45,8 @@ def _fill(table, rows):
 
 def _line(style=""):
     field = label("", style)
-    field.setTextFormat(C.Qt.PlainText)
-    field.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+    field.setTextFormat(C.Qt.TextFormat.PlainText)
+    field.setTextInteractionFlags(C.Qt.TextInteractionFlag.TextSelectableByMouse)
     field.setWordWrap(True)
     return field
 
@@ -55,7 +55,7 @@ class RecordBrowser(W.QDialog):
     def __init__(self, root, parent=None):
         super().__init__(parent)
         self.setWindowTitle("数据目录")
-        self.setWindowFlag(C.Qt.WindowContextHelpButtonHint, False)
+        self.setWindowFlag(C.Qt.WindowType.WindowContextHelpButtonHint, False)
         screen = W.QApplication.primaryScreen().availableGeometry()
         self.resize(min(1060, screen.width()-48), min(670, screen.height()-64))
         self.root = Path(root)
@@ -74,7 +74,7 @@ class RecordBrowser(W.QDialog):
         self.category.setMinimumWidth(142)
         self.versions = Choice()
         self.versions.setMinimumWidth(195)
-        self.versions.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.versions.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.versions.setAccessibleName("按材料版本筛选")
         self.search = W.QLineEdit()
         self.search.setPlaceholderText("搜索被试编号、材料版本或 ID")
@@ -232,7 +232,7 @@ class RecordBrowser(W.QDialog):
         current = self.selected()
         version = key[0] if key else (current.version_id if current else "")
         # The record search chooses an initial version, never silently excludes subjects.
-        RatingAnalysis(self.records, version, self.category.currentIndex() == 1, self.root, self).exec_()
+        RatingAnalysis(self.records, version, self.category.currentIndex() == 1, self.root, self).exec()
 
     def show_materials(self):
         r = self.selected()
@@ -257,7 +257,7 @@ class RecordBrowser(W.QDialog):
                       for ch, bottle, code, name, concentration, unit in r.materials])
         layout.addWidget(table, 1)
         layout.addLayout(row(None, button("关闭", dialog.accept)))
-        dialog.exec_()
+        dialog.exec()
 
     def open_selected(self):
         r = self.selected()
@@ -271,7 +271,7 @@ class RecordBrowser(W.QDialog):
     def save_index(self):
         filename, _ = W.QFileDialog.getSaveFileName(
             self, "另存当前筛选的材料版本清单", str(self.root / (self.category.currentText() + "_材料版本清单.csv")),
-            "CSV 表格 (*.csv)", options=W.QFileDialog.DontConfirmOverwrite)
+            "CSV 表格 (*.csv)", options=W.QFileDialog.Option.DontConfirmOverwrite)
         if not filename:
             return
         try:

@@ -6,7 +6,7 @@ import io
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W, QAction
 
 from profiles import (BUILTIN_PROFILES, FIELDS, ROLES, activate_profile, active_profile_id, blank_profile,
                       from_materials, layout as resolve_channels, list_profiles, material_table,
@@ -43,12 +43,12 @@ def row(*widgets):
 
 
 def confirm(owner, title, message):
-    box = W.QMessageBox(W.QMessageBox.Question, title, message, parent=owner)
-    box.setTextFormat(C.Qt.PlainText)
-    yes = box.addButton("确认", W.QMessageBox.AcceptRole)
-    cancel = box.addButton("取消", W.QMessageBox.RejectRole)
+    box = W.QMessageBox(W.QMessageBox.Icon.Question, title, message, parent=owner)
+    box.setTextFormat(C.Qt.TextFormat.PlainText)
+    yes = box.addButton("确认", W.QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton("取消", W.QMessageBox.ButtonRole.RejectRole)
     box.setDefaultButton(cancel)
-    box.exec_()
+    box.exec()
     return box.clickedButton() == yes
 
 
@@ -60,15 +60,16 @@ class Choice(W.QComboBox):
         painter = W.QStylePainter(self)
         option = W.QStyleOptionComboBox()
         self.initStyleOption(option)
-        text_area = self.style().subControlRect(W.QStyle.CC_ComboBox, option,
-                                                 W.QStyle.SC_ComboBoxEditField, self)
+        text_area = self.style().subControlRect(W.QStyle.ComplexControl.CC_ComboBox, option,
+                                                 W.QStyle.SubControl.SC_ComboBoxEditField, self)
         option.currentText = self.fontMetrics().elidedText(
-            option.currentText, C.Qt.ElideRight, max(0, text_area.width()-4))
-        painter.drawComplexControl(W.QStyle.CC_ComboBox, option)
-        painter.drawControl(W.QStyle.CE_ComboBoxLabel, option)
-        painter.setRenderHint(G.QPainter.Antialiasing)
+            option.currentText, C.Qt.TextElideMode.ElideRight, max(0, text_area.width()-4))
+        painter.drawComplexControl(W.QStyle.ComplexControl.CC_ComboBox, option)
+        painter.drawControl(W.QStyle.ControlElement.CE_ComboBoxLabel, option)
+        painter.setRenderHint(G.QPainter.RenderHint.Antialiasing)
         shade = "#526988" if self.isEnabled() else "#97a5bb"
-        painter.setPen(G.QPen(G.QColor(shade), 1.6, C.Qt.SolidLine, C.Qt.RoundCap, C.Qt.RoundJoin))
+        painter.setPen(G.QPen(G.QColor(shade), 1.6, C.Qt.PenStyle.SolidLine,
+                              C.Qt.PenCapStyle.RoundCap, C.Qt.PenJoinStyle.RoundJoin))
         x, y = self.width()-16, self.height()/2
         painter.drawPolyline(G.QPolygonF([
             C.QPointF(x-4, y-2), C.QPointF(x, y+2), C.QPointF(x+4, y-2)]))
@@ -110,8 +111,8 @@ def concentration(record):
 
 def display_item(text, alternate=False, color=None):
     item = W.QTableWidgetItem(str(text))
-    item.setFlags(C.Qt.ItemIsSelectable | C.Qt.ItemIsEnabled)
-    item.setTextAlignment(C.Qt.AlignCenter)
+    item.setFlags(C.Qt.ItemFlag.ItemIsSelectable | C.Qt.ItemFlag.ItemIsEnabled)
+    item.setTextAlignment(C.Qt.AlignmentFlag.AlignCenter)
     item.setForeground(G.QColor(color or ("#46464c" if alternate else "#626269")))
     return item
 
@@ -140,7 +141,7 @@ class BatchDivider(W.QStyledItemDelegate):
 class Sheet(W.QTableWidget):
     """Spreadsheet paste targets consecutive material rows, never air or empty bottles."""
     def keyPressEvent(self, event):
-        if not event.matches(G.QKeySequence.Paste):
+        if not event.matches(G.QKeySequence.StandardKey.Paste):
             return super().keyPressEvent(event)
         r, c = self.currentRow(), self.currentColumn()
         try:
@@ -195,20 +196,20 @@ class ProfileManager(W.QDialog):
         self.deleted.toggled.connect(self.refresh)
         self.hint = label("")
         self.hint.setWordWrap(True)
-        self.hint.setAlignment(C.Qt.AlignRight | C.Qt.AlignVCenter)
+        self.hint.setAlignment(C.Qt.AlignmentFlag.AlignRight | C.Qt.AlignmentFlag.AlignVCenter)
         header = row(switcher, self.hint)
         header.setStretch(1, 1)
         layout.addLayout(header)
         self.table = W.QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["版本名称", "类型", "气味数", "保存时间", "版本 ID"])
-        self.table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(W.QAbstractItemView.SingleSelection)
-        self.table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
-        self.table.horizontalHeader().setSectionResizeMode(0, W.QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(0, W.QHeaderView.ResizeMode.Stretch)
         for col, width in enumerate((72, 72, 154, 244), 1):
             self.table.setColumnWidth(col, width)
         layout.addWidget(self.table)
@@ -313,9 +314,9 @@ class MaterialEditor(W.QWidget):
         layout.addLayout(actions)
         layout.addSpacing(2)
         self.versions = Choice()
-        self.versions.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.versions.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.versions.setMinimumContentsLength(12)
-        self.versions.setSizePolicy(W.QSizePolicy.Expanding, W.QSizePolicy.Fixed)
+        self.versions.setSizePolicy(W.QSizePolicy.Policy.Expanding, W.QSizePolicy.Policy.Fixed)
         self.versions.currentTextChanged.connect(self.versions.setToolTip)
         self.versions.view().setMinimumWidth(360)
         self.versions.activated.connect(self.select)
@@ -324,7 +325,7 @@ class MaterialEditor(W.QWidget):
         self.notes.setPlaceholderText("可选，记录本版本的变化")
         for field in (self.name, self.notes):
             field.textChanged.connect(self.edit)
-        self.advanced = W.QAction("显示更多字段", self)
+        self.advanced = QAction("显示更多字段", self)
         self.advanced.setCheckable(True)
         self.version_label = label("材料版本", "muted")
         self.name_label = label("新版本名", "muted")
@@ -369,13 +370,14 @@ class MaterialEditor(W.QWidget):
         self.table = Sheet(0, CONCENTRATION+1+len(EXTRA))
         self.table.setHorizontalHeaderLabels(["序号", "批次", "瓶号", "通道", "材料名称",
                                               "浓度（选填）", *(FIELDS[key] for key in EXTRA)])
-        self.table.setEditTriggers(W.QAbstractItemView.DoubleClicked | W.QAbstractItemView.SelectedClicked |
-                                   W.QAbstractItemView.EditKeyPressed | W.QAbstractItemView.AnyKeyPressed)
+        trigger = W.QAbstractItemView.EditTrigger
+        self.table.setEditTriggers(trigger.DoubleClicked | trigger.SelectedClicked |
+                                   trigger.EditKeyPressed | trigger.AnyKeyPressed)
         self.table.itemChanged.connect(self.edit)
         self.connections = W.QTableWidget(0, 7)
         self.connections.setHorizontalHeaderLabels(["批次", "通道", "盒位", "左盒材料与浓度",
                                                     "通道", "盒位", "右盒材料与浓度"])
-        self.connections.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+        self.connections.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setItemDelegate(BatchDivider(self.table, 11, range(NAME-1, self.table.columnCount())))
         self.connections.setItemDelegate(BatchDivider(self.connections, 6, (0, 3)))
         for table, widths in ((self.table, (62, 66, 72, 78, 190, 196, 92, 92, 88, 128, 172)),
@@ -384,15 +386,16 @@ class MaterialEditor(W.QWidget):
             table.verticalHeader().setMinimumSectionSize(26)
             table.verticalHeader().setDefaultSectionSize(28 if table is self.table else 34)
             table.setShowGrid(False)
-            table.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
-            table.setHorizontalScrollMode(W.QAbstractItemView.ScrollPerPixel)
+            table.setVerticalScrollMode(W.QAbstractItemView.ScrollMode.ScrollPerPixel)
+            table.setHorizontalScrollMode(W.QAbstractItemView.ScrollMode.ScrollPerPixel)
             table.setAlternatingRowColors(True)
             for col, width in enumerate(widths):
                 table.setColumnWidth(col, width)
         for col in (3, 6):
-            self.connections.horizontalHeader().setSectionResizeMode(col, W.QHeaderView.Stretch)
+            self.connections.horizontalHeader().setSectionResizeMode(col, W.QHeaderView.ResizeMode.Stretch)
         for col in range(NAME, self.table.columnCount()):
-            self.table.horizontalHeaderItem(col).setTextAlignment(C.Qt.AlignVCenter | C.Qt.AlignLeft)
+            self.table.horizontalHeaderItem(col).setTextAlignment(
+                C.Qt.AlignmentFlag.AlignVCenter | C.Qt.AlignmentFlag.AlignLeft)
         self.pages.addWidget(self.table)
         self.pages.addWidget(self.connections)
         self.pages.currentChanged.connect(self.preview)
@@ -414,7 +417,7 @@ class MaterialEditor(W.QWidget):
         for col in range(CONCENTRATION+1, self.table.columnCount()):
             self.table.setColumnHidden(col, not enabled)
         for col, width in ((NAME, 190), (CONCENTRATION, 196)):
-            mode = W.QHeaderView.Interactive if enabled else W.QHeaderView.Stretch
+            mode = W.QHeaderView.ResizeMode.Interactive if enabled else W.QHeaderView.ResizeMode.Stretch
             self.table.horizontalHeader().setSectionResizeMode(col, mode)
             if enabled:
                 self.table.setColumnWidth(col, width)
@@ -431,7 +434,7 @@ class MaterialEditor(W.QWidget):
             prefix = "旧版 · " if profile.get("schema") == 2 else ""
             suffix = f"    {when}" if when else ""
             self.versions.addItem(f'{prefix}{profile["name"]}{suffix}', profile["id"])
-            self.versions.setItemData(self.versions.count()-1, profile["id"], C.Qt.ToolTipRole)
+            self.versions.setItemData(self.versions.count()-1, profile["id"], C.Qt.ItemDataRole.ToolTipRole)
         # A temporary demo selection can differ from the profile saved in config.json.
         keep = preserve_selection and self.current and self.current == self.profiles.get(self.current["id"])
         selected = self.current["id"] if keep else active
@@ -562,7 +565,7 @@ class MaterialEditor(W.QWidget):
             W.QMessageBox.warning(self, "无法打开版本管理", str(exc))
             return
         dialog = ProfileManager(self)
-        dialog.exec_()
+        dialog.exec()
         dialog.deleteLater()
 
     def select(self, index):
@@ -584,7 +587,7 @@ class MaterialEditor(W.QWidget):
 
     def new(self):
         dialog = NewLayout(self)
-        if dialog.exec_() and self.can_discard():
+        if dialog.exec() and self.can_discard():
             self.versions.setCurrentIndex(-1)
             self.show_version(None, dialog.count.value())
             self.name.setFocus()
@@ -593,7 +596,7 @@ class MaterialEditor(W.QWidget):
     def resize_materials(self):
         previous = self.table.rowCount()
         dialog = NewLayout(self, previous)
-        if not dialog.exec_():
+        if not dialog.exec():
             return
         count = dialog.count.value()
         if count == previous:

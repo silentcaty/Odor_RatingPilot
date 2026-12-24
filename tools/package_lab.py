@@ -1,22 +1,27 @@
-"""Create a portable Windows copy without reading any experiment results."""
+"""Create a portable platform-specific copy without reading any experiment results."""
 import argparse
 import json
 from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROJECT = "Odor_RatingPilot"
+MAC = (ROOT / "macos" / "launch.sh").is_file()
+PROJECT = "Odor_RatingPilot-macOS" if MAC else "Odor_RatingPilot"
+EXT = "command" if MAC else "cmd"
+PLATFORM_FILES = ("macos/launch.sh", "macos/check.py", "macos/update.py") if MAC else (
+    "windows/launch.cmd", "windows/check.py", "windows/update.py")
 REQUIRED = (
     "VERSION", "run.py", "README.md", "requirements.txt", "tools/package_lab.py",
-    "01_启动程序.cmd", "02_环境检查.cmd", "03_打包到实验室.cmd", "04_获取新版.cmd",
-    "windows/launch.cmd", "windows/check.py", "windows/update.py",
-    "app/workbench.py", "app/editor.py", "app/settings.py", "app/storage.py",
+    f"01_启动程序.{EXT}", f"02_环境检查.{EXT}", f"03_打包到实验室.{EXT}", f"04_获取新版.{EXT}",
+    *PLATFORM_FILES,
+    "app/qt_compat.py", "app/workbench.py", "app/editor.py", "app/settings.py", "app/storage.py",
     "app/records.py", "app/record_browser.py", "app/rating_analysis.py", "app/rating_stats.py",
-    "app/experiment.py", "app/protocol.py", "app/profiles.py", "app/hardware.py",
+    "app/experiment.py", "app/protocol.py", "app/profiles.py", "app/hardware.py", "app/serial_ports.py",
     "app/odor_page.py", "app/presentation.py", "app/rating_state.py", "app/scale_widgets.py",
     "app/respiration.py", "app/respiration_probe.py", "app/respiration_viewer.py",
     "app/telemetry.py", "app/observer.py", "app/displays.py", "app/alignment.py",
@@ -133,12 +138,12 @@ def build_package(root=ROOT, output=None, *, reproducible=False):
     try:
         with stream, ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
             def write(name, content):
-                entry = f"{PROJECT}/{name}"
-                # A retried release must have the same digest, regardless of checkout time.
-                if reproducible:
-                    entry = ZipInfo(entry)
-                    entry.create_system = 3
-                    entry.external_attr = 0o100644 << 16
+                stamp = (1980, 1, 1, 0, 0, 0) if reproducible else time.localtime()[:6]
+                entry = ZipInfo(f"{PROJECT}/{name}", stamp)
+                entry.create_system = 3
+                # Finder needs the executable bit even when the source was a Git ZIP.
+                launcher = name.endswith(".command") or name == "macos/launch.sh"
+                entry.external_attr = (0o100755 if launcher else 0o100644) << 16
                 archive.writestr(entry, content, compress_type=ZIP_DEFLATED)
 
             for name, path in sorted(files.items()):
@@ -170,7 +175,7 @@ def main(argv=None):
     if args.output is None and target.stem.rsplit("_", 1)[-1].isdigit():
         print("同版本迁移包已保留，本次已自动追加序号。")
     print(f"已生成并校验实验室迁移包 {target}")
-    print("请在新电脑上完整解压到可写目录，先运行 02_环境检查.cmd。")
+    print(f"请在新电脑上完整解压到可写目录，先运行 02_环境检查.{EXT}。")
     print("默认使用演示模式。真实实验前请重新核对串口、通道及延迟。")
 
 

@@ -4,6 +4,7 @@ import sys
 import time
 from profiles import CHANNELS
 from protocol import ALL_CLOSE, CLOSE_COMMANDS, OPEN_COMMANDS
+from serial_ports import resolve_port, serial_options
 
 STARTUP_SETTLE_S = 0.5
 STARTUP_RETRY_S = 0.25
@@ -70,27 +71,28 @@ class ValveController:
         try:
             if self.execute:
                 import serial
-                if not self.port:
-                    from serial.tools import list_ports
-                    candidates = [p.device for p in list_ports.comports()
-                                  if p.vid == 0x1A86 and p.pid == 0x55D3]
-                    if len(candidates) != 1:
-                        self.startup_error = (f"识别到 {len(candidates)} 个匹配的串口，请核对仪器串口。"
-                                              "本次未发送阀门指令。")
-                        raise RuntimeError("未找到唯一的 VID:PID=1A86:55D3 嗅觉仪，请在参数设置中指定串口。")
-                    self.port = candidates[0]
+                try:
+                    self.port = resolve_port(self.port)
+                except Exception as exc:
+                    self.startup_error = f"未能确定仪器串口。{exc} 本次未发送阀门指令。"
+                    raise RuntimeError(self.startup_error) from exc
                 try:
                     self.device = serial.Serial(self.port, 115200, bytesize=8, parity="N", stopbits=1,
-                                                timeout=0, write_timeout=0.1,
-                                                xonxoff=False, rtscts=False, dsrdtr=False)
+                                                timeout=0, write_timeout=0.1, xonxoff=False,
+                                                rtscts=False, dsrdtr=False, **serial_options())
                 except Exception as exc:
-                    if "cannot configure port" in str(exc).lower():
-                        self.startup_error = f"Windows 无法配置 {self.port}，本次未发送阀门指令。"
-                        hint = ("Windows 在设置串口参数时失败。请核对设备管理器中的 COM 口和设备状态，"
-                                "检查仪器供电、USB 连接及厂商串口驱动；这不等同于文件访问权限错误。")
+                    mac = sys.platform == "darwin"
+                    system = "macOS" if mac else "Windows"
+                    port_hint = "/dev/cu.* 路径" if mac else "设备管理器中的 COM 口"
+                    if "configure port" in str(exc).lower():
+                        self.startup_error = f"{system} 无法配置 {self.port}，本次未发送阀门指令。"
+                        hint = (f"{system} 在设置串口参数时失败。请核对 {port_hint}和设备状态，"
+                                "检查仪器供电、USB 连接及厂商串口驱动。")
+                        if not mac:
+                            hint += "这不等同于文件访问权限错误。"
                     else:
                         self.startup_error = f"无法打开 {self.port}，请核对端口和占用情况。本次未发送阀门指令。"
-                        hint = ("请核对 COM 口是否存在，并关闭占用该端口的串口助手或其他实验进程；"
+                        hint = (f"请核对 {port_hint}并关闭占用该端口的空闲监视或其他串口程序。"
                                 "同时检查仪器供电、USB 连接和串口驱动。")
                     raise ConnectionError(
                         f"无法打开/配置串口 {self.port}（115200 baud，8-N-1，无流控）。"

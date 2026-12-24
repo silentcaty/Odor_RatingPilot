@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from storage import atomic_write_text
+from storage import atomic_write_text, move_exclusive
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,10 +49,9 @@ def ensure_local_config(path=DEFAULT_CONFIG):
     config = portable_settings(path.with_name("defaults.json"))
     if not config.get("active_profile") or not config.get("batch"):
         raise ValueError("defaults.json 缺少材料版本或批次，请恢复默认模板。")
-    content = (json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    content = json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     try:
-        with path.open("xb") as stream:
-            stream.write(content)
+        atomic_write_text(path, content, create_only=True)
     except FileExistsError:
         # A second launcher may have created it since the existence check.
         pass
@@ -302,7 +301,7 @@ def save_profile(config_path, draft):
     path = profile_path(config_path, profile["id"])
     if path.exists() or profile_path(config_path, profile["id"], deleted=True).exists():
         raise FileExistsError(path)
-    atomic_write_text(path, json.dumps(profile, ensure_ascii=False, indent=2) + "\n")
+    atomic_write_text(path, json.dumps(profile, ensure_ascii=False, indent=2) + "\n", create_only=True)
     return profile
 
 
@@ -344,13 +343,12 @@ def move_profile(config_path, profile, *, restore=False):
 
     active = active_profile_id(config)
     target.parent.mkdir(exist_ok=True)
-    # Windows rename refuses to overwrite a concurrent restore or deletion.
-    source.rename(target)
+    move_exclusive(source, target)
     if not restore and active == key:
         try:
             activate_profile(config, "original")
         except (OSError, ValueError):
-            target.rename(source)
+            move_exclusive(target, source)
             raise
 
 

@@ -5,14 +5,14 @@ from collections import Counter
 from html import escape
 from pathlib import Path
 
-from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
+from qt_compat import C, G, W
 
 from editor import Choice, button, row
 from rating_stats import DIMENSIONS, export_stats, load_ratings
 from theme import CheckBox, label
 
 COLORS = ("#1468D1", "#B14174", "#AE5709", "#007C73")
-CENTER = C.Qt.AlignCenter
+CENTER = C.Qt.AlignmentFlag.AlignCenter
 
 
 def value_text(value):
@@ -35,7 +35,7 @@ class RatingCells(W.QStyledItemDelegate):
         r = option.rect
         painter.setClipRect(r)
         painter.fillRect(r, G.QColor("#f7f9fc" if index.row() % 2 else "#ffffff"))
-        painter.setRenderHint(G.QPainter.Antialiasing)
+        painter.setRenderHint(G.QPainter.RenderHint.Antialiasing)
         x0 = r.left()+11
         x1 = r.right()-(11 if detail else 54)
         y = r.center().y()
@@ -53,21 +53,21 @@ class RatingCells(W.QStyledItemDelegate):
                 # Only stack equal ratings vertically, never move the horizontal value.
                 ink = G.QColor(color)
                 ink.setAlpha(120)
-                painter.setPen(C.Qt.NoPen)
+                painter.setPen(C.Qt.PenStyle.NoPen)
                 painter.setBrush(ink)
                 for score, count in Counter(item.points[dim]).items():
                     step = min(5, 22/max(1, count-1))
                     for i in range(count):
                         painter.drawEllipse(C.QPointF(x(score), y+step*(i-(count-1)/2)), 3, 3)
             else:
-                painter.setPen(G.QPen(color, 3, C.Qt.SolidLine, C.Qt.RoundCap))
+                painter.setPen(G.QPen(color, 3, C.Qt.PenStyle.SolidLine, C.Qt.PenCapStyle.RoundCap))
                 painter.drawLine(C.QPointF(x0, y), C.QPointF(x(mean), y))
             painter.setPen(G.QPen(G.QColor("white"), 1.5))
             painter.setBrush(color)
             painter.drawEllipse(C.QPointF(x(mean), y), 5.5, 5.5)
         if not detail:
             painter.setPen(color)
-            painter.drawText(r.adjusted(0, 0, -9, 0), C.Qt.AlignRight | C.Qt.AlignVCenter,
+            painter.drawText(r.adjusted(0, 0, -9, 0), C.Qt.AlignmentFlag.AlignRight | C.Qt.AlignmentFlag.AlignVCenter,
                              value_text(mean))
         painter.restore()
 
@@ -80,11 +80,11 @@ class RatingTable(W.QTableWidget):
         self.setShowGrid(False)
         self.verticalHeader().hide()
         self.verticalHeader().setDefaultSectionSize(39)
-        self.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
-        self.setSelectionMode(W.QAbstractItemView.NoSelection)
+        self.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionMode(W.QAbstractItemView.SelectionMode.NoSelection)
         self.setAlternatingRowColors(True)
         self.setWordWrap(False)
-        self.setHorizontalScrollMode(W.QAbstractItemView.ScrollPerPixel)
+        self.setHorizontalScrollMode(W.QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setStyleSheet("QTableWidget::item {padding: 0 6px;} QTableWidget {alternate-background-color:#f7f9fc;}")
         self.horizontalHeader().setMinimumSectionSize(42)
 
@@ -138,8 +138,8 @@ class RatingAnalysis(W.QDialog):
     def __init__(self, records, version_id, simulated, root, parent=None):
         super().__init__(parent)
         self.setWindowTitle("四维评分分析")
-        self.setWindowFlag(C.Qt.WindowContextHelpButtonHint, False)
-        self.setWindowFlag(C.Qt.WindowMaximizeButtonHint, True)
+        self.setWindowFlag(C.Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setWindowFlag(C.Qt.WindowType.WindowMaximizeButtonHint, True)
         screen = (parent.screen() if parent and hasattr(parent, "screen") else W.QApplication.primaryScreen())
         area = screen.availableGeometry()
         self.resize(min(1210, area.width()-42), min(850, area.height()-56))
@@ -155,7 +155,7 @@ class RatingAnalysis(W.QDialog):
         self.export = button("导出统计…", self.save_csv, "primary")
         layout.addLayout(row(label("四维评分", "title"), label(self.kind), None, self.image, self.export))
         self.versions = Choice()
-        self.versions.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.versions.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.versions.setMinimumWidth(140)
         names = {}
         for r in records:
@@ -235,7 +235,7 @@ class RatingAnalysis(W.QDialog):
         self.checks.clear()
         for subject in self.data.participants:
             check = CheckBox()
-            check.setText(check.fontMetrics().elidedText(subject, C.Qt.ElideMiddle, 94).replace("&", "&&"))
+            check.setText(check.fontMetrics().elidedText(subject, C.Qt.TextElideMode.ElideMiddle, 94).replace("&", "&&"))
             check.setToolTip(escape(subject))
             check.setAccessibleName(subject)
             check.setChecked(True)
@@ -295,7 +295,7 @@ class RatingAnalysis(W.QDialog):
         suggested = self.root / f"{self.kind}_{self.data.version_id}_评分{title}.{suffix}"
         name, _ = W.QFileDialog.getSaveFileName(self, "保存评分" + title, str(suggested),
                                                 f"{suffix.upper()} (*.{suffix})",
-                                                options=W.QFileDialog.DontConfirmOverwrite)
+                                                options=W.QFileDialog.Option.DontConfirmOverwrite)
         if not name:
             return
         try:
@@ -308,16 +308,16 @@ class RatingAnalysis(W.QDialog):
     def render_chart(self, path):
         # Render all rows, including those scrolled off the operator's screen.
         chart = RatingTable()
-        chart.setVerticalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
-        chart.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
-        chart.setAttribute(C.Qt.WA_DontShowOnScreen)
+        chart.setVerticalScrollBarPolicy(C.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        chart.setHorizontalScrollBarPolicy(C.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        chart.setAttribute(C.Qt.WidgetAttribute.WA_DontShowOnScreen)
         chart.resize(1150, 240)
         chart.populate(self.table.rows, self.dimension)
         chart.ensurePolished()
         chart.resize(1150, chart.horizontalHeader().sizeHint().height()+chart.verticalHeader().length()+6)
         chart.show()
         chart.fit_columns()
-        image = G.QImage((chart.width()+52)*2, (chart.height()+161)*2, G.QImage.Format_RGB32)
+        image = G.QImage((chart.width()+52)*2, (chart.height()+161)*2, G.QImage.Format.Format_RGB32)
         if image.isNull():
             raise ValueError("图表过大，请改用导出统计。")
         image.fill(G.QColor("white"))
@@ -330,7 +330,8 @@ class RatingAnalysis(W.QDialog):
             painter.setFont(font)
             title = self.data.version_name or self.data.version_id
             view = "四维评分" if self.dimension < 0 else DIMENSIONS[self.dimension]
-            painter.drawText(26, 37, painter.fontMetrics().elidedText(f"{view}    ·    {title}", C.Qt.ElideRight, 1140))
+            painter.drawText(26, 37, painter.fontMetrics().elidedText(
+                f"{view}    ·    {title}", C.Qt.TextElideMode.ElideRight, 1140))
             font.setBold(False)
             font.setPixelSize(14)
             painter.setFont(font)
@@ -339,12 +340,12 @@ class RatingAnalysis(W.QDialog):
                                      f"    ·    {len(self.selected)} 人    ·    {self.summary.text()}")
             chart.render(painter, C.QPoint(26, 82))
             caption = self.legend.text().replace("选上方维度查看分布。", "")
-            painter.drawText(C.QRect(26, chart.height()+94, 1150, 59), C.Qt.AlignLeft, caption)
+            painter.drawText(C.QRect(26, chart.height()+94, 1150, 59), C.Qt.AlignmentFlag.AlignLeft, caption)
         finally:
             painter.end()
             chart.close()
         buf = C.QBuffer()
-        buf.open(C.QIODevice.WriteOnly)
+        buf.open(C.QIODevice.OpenModeFlag.WriteOnly)
         if not image.save(buf, "PNG"):
             raise ValueError("未能生成 PNG 图片。")
         with path.open("xb") as stream:

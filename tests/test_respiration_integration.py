@@ -19,6 +19,9 @@ from rating_state import RatingsState
 from test_protocol import FakeUI
 
 
+FAKE_PORT = "/dev/cu.FAKE_RESPIRATION_PORT" if sys.platform == "darwin" else "FAKE_RESPIRATION_PORT"
+
+
 class RespirationIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -27,13 +30,13 @@ class RespirationIntegrationTests(unittest.TestCase):
         self.config = write_test_protocol(self.folder)
         cfg = json.loads(self.config.read_text(encoding="utf-8"))
         cfg.update(mapping_confirmed=True, delay_calibrated=True,
-                   fullscreen=True, port="FAKE_RESPIRATION_PORT")
+                   fullscreen=True, port=FAKE_PORT)
         self.config.write_text(json.dumps(cfg), encoding="utf-8")
 
     def run_fake_task(self, *, record=False, start_error=None, stop_error=None,
                       running_error=None, abort_during_green=False,
                       stop_delay_s=0, close_active_error=None):
-        output = self.folder / ("recorded" if record else "default")
+        output = self.folder / ("recorded" if record else "disabled")
         timeline, recorders = [], []
         wire = Mock()
         wire.write.side_effect = lambda data: (timeline.append(("write", data)) or 1)
@@ -96,8 +99,7 @@ class RespirationIntegrationTests(unittest.TestCase):
 
         argv = ["task.py", "--config", str(self.config), "--execute", "--participant", "TEST",
                 "--output", str(output)]
-        if record:
-            argv.append("--record-respiration")
+        argv.append("--record-respiration" if record else "--no-record-respiration")
         modules = dict(serial=fake_serial, psychopy=types.SimpleNamespace(__version__="offline_fake"),
                        respiration=types.SimpleNamespace(RespirationRecorder=Recorder) if record else None)
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -112,16 +114,26 @@ class RespirationIntegrationTests(unittest.TestCase):
                 self.assertIs(caught.exception, start_error)
             else:
                 experiment.main("dimensions")
+        if not record or start_error:
+            self.assertNotIn(experiment.RESPIRATION_FOLDER_PREFIX, stdout.getvalue())
         data = json.loads((output / "session.json").read_text(encoding="utf-8"))
         return data, timeline, recorders, wire, ui, stderr.getvalue()
 
-    def test_default_does_not_load_recorder_or_add_respiration_data(self):
+    def test_opt_out_does_not_load_recorder_or_add_respiration_data(self):
         data, timeline, recorders, wire, _, _ = self.run_fake_task()
         self.assertNotIn("respiration", data)
         self.assertEqual(recorders, [])
         self.assertEqual([x[1] for x in timeline if x[0] == "write"],
                          [b"o", b"\x12", b"\x32", b"\x01", b"\x21", b"\x12", b"\x32"])
         wire.close.assert_called_once()
+
+    def test_real_signal_monitor_requires_recording_before_hardware_start(self):
+        with patch.object(experiment, "ValveController") as controller, \
+                redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            experiment.main("memory", ["--config", str(self.config), "--execute", "--participant", "TEST",
+                                       "--no-record-respiration", "--signal", "--observer-screen", "1"])
+        self.assertIn("真实呼吸波形需勾选同步采集呼吸信号", stderr.getvalue())
+        controller.assert_not_called()
 
     def test_recording_shares_port_and_clock_and_preserves_commands_and_trial_timing(self):
         baseline, _, _, _, _, _ = self.run_fake_task()
@@ -130,7 +142,7 @@ class RespirationIntegrationTests(unittest.TestCase):
         self.assertIs(recorder.device, wire)
         self.assertEqual(recorder.now, ui.now)
         self.assertEqual(recorder.folder, self.folder / "recorded" / "respiration")
-        self.assertEqual(recorder.metadata["port"], "FAKE_RESPIRATION_PORT")
+        self.assertEqual(recorder.metadata["port"], FAKE_PORT)
         self.assertEqual(recorder.metadata["baud"], 115200)
         self.assertEqual(recorder.metadata["channel_mapping"], "unknown")
         self.assertEqual(recorder.metadata["protocol"], "observed_ascii_three_columns")
@@ -248,14 +260,14 @@ class RespirationIntegrationTests(unittest.TestCase):
         controller.assert_not_called()
 
     def test_plan_describes_recording_without_importing_psychopy_or_device(self):
-        argv = ["task.py", "--config", str(self.config), "--plan", "--record-respiration"]
-        stdout = io.StringIO()
-        with patch.object(sys, "argv", argv), \
-                patch.dict(sys.modules, {"psychopy": None, "serial": None, "respiration": None}), \
-                patch.object(experiment, "ValveController") as controller, redirect_stdout(stdout):
-            experiment.main("dimensions")
-        self.assertIn("此计划不连接设备", stdout.getvalue())
-        controller.assert_not_called()
+        for flags, recording in ((["--record-respiration"], True), (["--execute"], True),
+                                 (["--execute", "--no-record-respiration"], False), (["--simulate"], False)):
+            with self.subTest(flags=flags), \
+                    patch.dict(sys.modules, {"psychopy": None, "serial": None, "respiration": None}), \
+                    patch.object(experiment, "ValveController") as controller, redirect_stdout(io.StringIO()) as out:
+                experiment.main("dimensions", ["--config", str(self.config), "--plan", *flags])
+                self.assertEqual("呼吸采集已选择" in out.getvalue(), recording)
+                controller.assert_not_called()
 
 
 if __name__ == "__main__":

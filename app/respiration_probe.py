@@ -7,15 +7,7 @@ from datetime import datetime
 import time
 
 from profiles import ROOT
-
-
-def resolve_port(requested, ports):
-    if requested and requested.strip():
-        return requested.strip()
-    candidates = [p.device for p in ports if (p.vid, p.pid) == (0x1A86, 0x55D3)]
-    if len(candidates) != 1:
-        raise ValueError("未找到唯一的 VID:PID=1A86:55D3 嗅觉仪，请通过 --port 指定端口。")
-    return candidates[0]
+from serial_ports import resolve_port, serial_options
 
 
 def main(argv=None):
@@ -40,7 +32,7 @@ def main(argv=None):
                 timestamp_note='Host receive times; not device sample timestamps.',
                 ports=[dict(device=p.device, description=p.description, hwid=p.hwid) for p in ports])
     device = serial.Serial(port=None, baudrate=args.baud, bytesize=8, parity='N', stopbits=1,
-                           timeout=0.05, xonxoff=False, rtscts=False, dsrdtr=False)
+                           timeout=0.05, xonxoff=False, rtscts=False, dsrdtr=False, **serial_options())
     device.dtr = False
     device.rts = False
     device.port = args.port
