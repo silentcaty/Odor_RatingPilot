@@ -55,10 +55,22 @@ exit /b 1
 
 :run
 if /i "%~1"=="--check" goto check
+if /i "%~1"=="--windowed" goto windowed
 "%interpreter%" -B "%~dp0..\run.py" %*
 set "status=%errorlevel%"
 if not "%status%"=="0" if "%~1"=="" echo Check the Python environment with 02_*.cmd or windows\launch.cmd --check.
 exit /b %status%
+
+:windowed
+rem One-time bootstrap when the native shortcut has not yet been created.
+for %%P in ("%interpreter%") do set "windowless=%%~dpPpythonw.exe"
+if not exist "%windowless%" goto fallbackConsole
+start "" "%windowless%" -B "%~dp0..\run.py" console
+exit /b %errorlevel%
+
+:fallbackConsole
+"%interpreter%" -B "%~dp0..\run.py" console
+exit /b %errorlevel%
 
 :check
 "%interpreter%" -B "%~dp0check.py"

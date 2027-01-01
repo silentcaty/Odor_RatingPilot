@@ -5,3 +5,5 @@ PyQt5==5.15.6
 pyserial==3.5
 matplotlib==3.4.3
 numpy==1.24.4
+# 在本机生成 Windows 图标入口，PsychoPy Standalone 已包含。
+pywin32>=302; sys_platform == "win32"

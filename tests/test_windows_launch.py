@@ -93,6 +93,27 @@ class PortableEntryTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             check_lab.check_paths(self.root)
 
+    @unittest.skipUnless(os.name == "nt", "Windows shell only")
+    def test_graphical_shortcut_is_local_windowless_and_repairable(self):
+        sys.path.insert(0, str(ROOT / "app"))
+        self.addCleanup(sys.path.pop, 0)
+        from desktop_entry import ensure_launcher
+        import pythoncom
+        from win32com.shell import shell
+        shutil.copyfile(ROOT / "windows/launch.cmd", self.root / "windows/launch.cmd")
+        target = ensure_launcher(self.root)
+        self.assertEqual(target.name, "气味评分实验.lnk")
+        before = target.stat().st_mtime_ns
+        self.assertEqual(ensure_launcher(self.root).stat().st_mtime_ns, before)
+        ensure_launcher(self.root, repair=True)
+        link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None,
+                                          pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+        link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(target))
+        self.assertEqual(Path(link.GetPath(0)[0]).name.lower(), "pythonw.exe")
+        self.assertEqual(Path(link.GetWorkingDirectory()), self.root.resolve())
+        self.assertEqual(link.GetArguments(), f'-E -s -B -X utf8 "{self.root.resolve() / "run.py"}" console')
+        self.assertTrue(Path(link.GetIconLocation()[0]).is_file())
+
     def test_protocol_errors_are_reported(self):
         (self.root / "run.py").write_text(
             "import sys\nif '--plan' in sys.argv: sys.exit('bad profile')", encoding="utf-8")

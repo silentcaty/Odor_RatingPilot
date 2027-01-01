@@ -113,6 +113,12 @@ def main():
         return 1
     if os.name == "nt" and not (Path(os.environ.get("WINDIR", "")) / "Fonts" / "simsun.ttc").exists():
         print("[提示] 未找到系统宋体文件，请在演示中确认中文字体能正常显示。")
+    sys.path.insert(0, str(ROOT / "app"))
+    try:
+        from desktop_entry import try_launcher
+        try_launcher(ROOT, repair=True)
+    finally:
+        sys.path.pop(0)
     print("环境自检通过。未打开实验窗口或连接设备。请先用演示模式核对显示与流程。")
     return 0
 
